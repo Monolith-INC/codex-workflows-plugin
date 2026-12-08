@@ -463,13 +463,14 @@ class LocalTrackerStore:
         )
 
     def _work_item(self, record: dict[str, Any]) -> WorkItem:
+        original_url = record.get("url")
         return WorkItem(
             str(record["id"]),
             str(record["key"]),
             str(record["title"]),
             WorkItemKind(str(record["kind"])),
             LogicalState(str(record["state"])),
-            str(record["key"]),
+            original_url if isinstance(original_url, str) else str(record["key"]),
             str(record.get("description") or ""),
             str(record["parentId"]) if record.get("parentId") else None,
             dict(record),
