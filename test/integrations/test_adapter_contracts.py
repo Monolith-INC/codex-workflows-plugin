@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -127,6 +128,13 @@ class AdapterContractTests(unittest.TestCase):
             task = adapter.create_work_item(
                 "task", "Persist records", "Task", story.key
             )
+            self.assertEqual(adapter.get_work_item(story.id).url, story.key)
+            record_path = root / ".local-tracker" / "backlog" / f"{story.key}.json"
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            url = "backlog/DAY-001-task-counts.md"
+            record_path.write_text(json.dumps({**record, "url": url}), encoding="utf-8")
+            self.assertEqual(adapter.get_work_item(story.id).url, url)
+            self.assertEqual(adapter.list_children(feature.id)[0].url, url)
 
             self.assertEqual(epic.key, "EPIC-0001")
             self.assertEqual(
