@@ -40,6 +40,7 @@ class DiscoveryTests(unittest.TestCase):
             connection={"command": "true", "args": []},
             discovered_tools=[
                 "get_work_item",
+                "update_work_item",
                 "search_work_items",
                 "create_work_item",
                 "list_children",

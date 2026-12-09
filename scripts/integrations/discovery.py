@@ -205,6 +205,8 @@ def discover_provider_capabilities(
     candidates = (
         TRACKER_BINDING_CANDIDATES if kind == "tracker" else SCM_BINDING_CANDIDATES
     )
+    if kind == "tracker" and adapter == "local_tracker":
+        candidates = {**candidates, "update_work_item": ("update_work_item",)}
     resolved, missing = resolve_bindings(tools, candidates, preferred_bindings)
     mappings = (
         mapping_presets(adapter) if kind == "tracker" else {"kinds": {}, "states": {}}

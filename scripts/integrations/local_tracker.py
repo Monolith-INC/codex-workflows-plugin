@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import tempfile
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +30,11 @@ from .contracts import (
     WorkItemKind,
 )
 
+LOCAL_TRACKER_WRITE_CONTRACT = 1
+
 LOCAL_TRACKER_BINDINGS = {
     "get_work_item": "get_work_item",
+    "update_work_item": "update_work_item",
     "search_work_items": "search_work_items",
     "create_work_item": "create_work_item",
     "list_children": "list_children",
@@ -67,6 +74,7 @@ LOCAL_TRACKER_TOOLS = [
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "parentRef": {"type": "string"},
+                "requestId": {"type": "string", "minLength": 1},
             },
         },
     },
@@ -77,6 +85,19 @@ LOCAL_TRACKER_TOOLS = [
             "type": "object",
             "required": ["ref"],
             "properties": {"ref": {"type": "string"}},
+        },
+    },
+    {
+        "name": "update_work_item",
+        "description": "Edit a local ticket by key or ID.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "changes"],
+            "properties": {
+                "ref": {"type": "string"},
+                "changes": {"type": "object"},
+                "expectedVersion": {"type": "string"},
+            },
         },
     },
     {
@@ -162,6 +183,46 @@ class LocalTrackerAdapter(TrackerAdapter):
             args["parentRef"] = parent_ref
         return _work_item(self._call("create_work_item", args), self.mappings)
 
+    def create_work_item_with_request(
+        self,
+        kind: str,
+        title: str,
+        description: str,
+        parent_ref: str | None,
+        request_id: str,
+    ) -> WorkItem:
+        return _work_item(
+            self._call(
+                "create_work_item",
+                {
+                    "kind": kind,
+                    "title": title,
+                    "description": description,
+                    "parentRef": parent_ref,
+                    "requestId": request_id,
+                },
+            ),
+            self.mappings,
+        )
+
+    def update_work_item(
+        self,
+        ref: str,
+        changes: dict[str, Any],
+        expected_version: str | None = None,
+    ) -> WorkItem:
+        return _work_item(
+            self._call(
+                "update_work_item",
+                {
+                    "ref": ref,
+                    "changes": changes,
+                    "expectedVersion": expected_version,
+                },
+            ),
+            self.mappings,
+        )
+
     def transition_work_item(self, ref: str, state: str) -> WorkItem:
         return _work_item(
             self._call("transition_work_item", {"ref": ref, "state": state}),
@@ -224,6 +285,45 @@ class LocalTrackerAdapter(TrackerAdapter):
         )
 
 
+def _version(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _locked_write(method):
+    """Serialize mutations across both host processes with a crash-released lock."""
+
+    @wraps(method)
+    def apply(store, *args, **kwargs):
+        with (store.root / ".write.lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            return method(store, *args, **kwargs)
+
+    return apply
+
+
+def _atomic_text(path: Path, value: str) -> None:
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False
+    ) as handle:
+        temporary = Path(handle.name)
+        try:
+            handle.write(value)
+            handle.flush()
+            os.fsync(handle.fileno())
+            handle.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 class LocalTrackerStore:
     """Store work items and workflow artifacts below ``.local-tracker``."""
 
@@ -275,12 +375,14 @@ class LocalTrackerStore:
         )
         return {"items": [item.__dict__ for item in page], "nextCursor": next_cursor}
 
+    @_locked_write
     def create_work_item(
         self,
         kind: str,
         title: str,
         description: str,
         parent_ref: str | None = None,
+        request_id: str | None = None,
     ) -> WorkItem:
         try:
             work_kind = WorkItemKind(kind)
@@ -288,6 +390,29 @@ class LocalTrackerStore:
             raise IntegrationError(
                 "invalid_work_item", f"Unsupported work-item kind: {kind}"
             ) from exc
+        if request_id is not None and (
+            not isinstance(request_id, str) or not request_id.strip()
+        ):
+            raise IntegrationError(
+                "invalid_work_item", "Create request ID must be a non-empty string."
+            )
+        fingerprint = _version([kind, title, description, parent_ref or ""])
+        if request_id is not None:
+            prior = next(
+                (
+                    record
+                    for _, record in self._records()
+                    if record.get("createRequestId") == request_id
+                ),
+                None,
+            )
+            if prior is not None:
+                if prior.get("createRequestFingerprint") != fingerprint:
+                    raise IntegrationError(
+                        "request_conflict",
+                        "Create request ID already has different inputs.",
+                    )
+                return self._work_item(prior)
         parent_id: str | None = None
         if parent_ref:
             _parent_path, parent = self._find_record(parent_ref)
@@ -312,11 +437,74 @@ class LocalTrackerStore:
             "updatedAt": now,
             "links": [],
         }
+        if request_id is not None:
+            record.update(
+                createRequestId=request_id, createRequestFingerprint=fingerprint
+            )
         self._write_record(
             self.root / LogicalState.BACKLOG.value / f"{key}.json", record
         )
         return self._work_item(record)
 
+    @_locked_write
+    def update_work_item(
+        self,
+        ref: str,
+        changes: dict[str, Any],
+        expected_version: str | None = None,
+    ) -> WorkItem:
+        path, record = self._find_record(ref)
+        if (
+            not isinstance(changes, dict)
+            or not changes
+            or any(
+                key not in {"title", "description", "parent"}
+                or not isinstance(value, str)
+                for key, value in changes.items()
+            )
+            or ("title" in changes and not changes["title"].strip())
+        ):
+            raise IntegrationError(
+                "invalid_work_item", "Expected a title, description, or parent edit."
+            )
+        if expected_version is not None and expected_version != _version(record):
+            raise IntegrationError(
+                "stale_work_item",
+                "The work item changed. Read it again before editing.",
+            )
+        updated = {
+            **record,
+            **{key: changes[key] for key in ("title", "description") if key in changes},
+        }
+        if "parent" in changes:
+            parent = changes["parent"]
+            visited = {str(record["id"])}
+            parent_id = None
+            while parent:
+                try:
+                    _, ancestor = self._find_record(parent)
+                except IntegrationError as exc:
+                    if exc.code != "work_item_not_found":
+                        raise
+                    raise IntegrationError(
+                        "invalid_parent", "The selected parent does not exist."
+                    ) from exc
+                ancestor_id = str(ancestor["id"])
+                if ancestor_id in visited:
+                    raise IntegrationError(
+                        "invalid_parent", "The parent would create a cycle."
+                    )
+                visited.add(ancestor_id)
+                parent_id = parent_id or ancestor_id
+                parent = ancestor.get("parentId")
+            updated["parentId"] = parent_id
+        if updated == record:
+            return self._work_item(record)
+        updated["updatedAt"] = datetime.now(timezone.utc).isoformat()
+        self._write_record(path, updated)
+        return self._work_item(updated)
+
+    @_locked_write
     def transition_work_item(self, ref: str, state: str) -> WorkItem:
         try:
             target_state = LogicalState(state)
@@ -325,9 +513,10 @@ class LocalTrackerStore:
                 "invalid_state", f"Unsupported logical state: {state}"
             ) from exc
         path, record = self._find_record(ref)
-        record["state"] = target_state.value
-        record["updatedAt"] = datetime.now(timezone.utc).isoformat()
-        self._write_record(path, record)
+        if record["state"] != target_state.value:
+            record["state"] = target_state.value
+            record["updatedAt"] = datetime.now(timezone.utc).isoformat()
+            self._write_record(path, record)
         target = self.root / target_state.value / path.name
         if target != path:
             path.replace(target)
@@ -341,6 +530,7 @@ class LocalTrackerStore:
             if str(record.get("parentId") or "") == str(parent["id"])
         ]
 
+    @_locked_write
     def publish_artifact(
         self,
         ref: str,
@@ -354,11 +544,19 @@ class LocalTrackerStore:
             (
                 artifact
                 for artifact in self.list_artifacts(str(record["id"]), kind)
-                if artifact.title == title and artifact.revision == revision
+                if artifact.revision == revision
             ),
             None,
         )
         if existing is not None:
+            if (
+                existing.title != title
+                or existing.provider_data.get("content") != content
+            ):
+                raise IntegrationError(
+                    "artifact_conflict",
+                    "That artifact revision already has a different title or body.",
+                )
             return ArtifactRef(
                 existing.id,
                 existing.kind,
@@ -371,20 +569,39 @@ class LocalTrackerStore:
             )
         safe_title = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-") or "artifact"
         safe_kind = re.sub(r"[^A-Za-z0-9._-]+", "-", kind).strip("-") or "artifact"
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", str(record["key"])):
+            raise IntegrationError(
+                "invalid_artifact", "Ticket key is not a safe directory component."
+            )
         filename = f"{safe_kind}--{safe_title}--r{revision}.md"
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", revision)
+            or len(filename) > 240
+        ):
+            filename = f"artifact-{_version([kind, title, revision])}.md"
         path = self.artifacts_root / str(record["key"]) / filename
+        if self.artifacts_root.is_symlink() or path.parent.is_symlink():
+            raise IntegrationError(
+                "invalid_artifact",
+                "Artifact storage must stay inside the local tracker.",
+            )
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
+        if path.exists() or path.is_symlink():
+            raise IntegrationError(
+                "artifact_conflict", "Artifact destination is already occupied."
+            )
+        _atomic_text(
+            path,
             _encode_artifact_envelope(
                 kind=kind, title=title, revision=revision, content=content
             ),
-            encoding="utf-8",
         )
         return self._artifact(
             path,
             kind=kind,
             title=title,
             revision=revision,
+            content=content,
             outcome="created",
             attempts=1,
         )
@@ -396,12 +613,13 @@ class LocalTrackerStore:
             return []
         artifacts: list[ArtifactRef] = []
         for path in sorted(directory.glob("*.md")):
-            parsed = _parse_artifact_envelope(path.read_text(encoding="utf-8"))
+            parsed = _parse_artifact_envelope(path.read_bytes().decode("utf-8"))
             if parsed is None or (kind is not None and parsed["kind"] != kind):
                 continue
             artifacts.append(self._artifact(path, **parsed))
         return artifacts
 
+    @_locked_write
     def link_development_artifact(
         self,
         ref: str,
@@ -458,9 +676,7 @@ class LocalTrackerStore:
         return f"{prefix}-{max(numbers, default=0) + 1:04d}"
 
     def _write_record(self, path: Path, record: dict[str, Any]) -> None:
-        path.write_text(
-            json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        _atomic_text(path, json.dumps(record, indent=2, sort_keys=True) + "\n")
 
     def _work_item(self, record: dict[str, Any]) -> WorkItem:
         original_url = record.get("url")
@@ -473,7 +689,7 @@ class LocalTrackerStore:
             original_url if isinstance(original_url, str) else str(record["key"]),
             str(record.get("description") or ""),
             str(record["parentId"]) if record.get("parentId") else None,
-            dict(record),
+            {**record, "version": _version(record)},
         )
 
     def _artifact(

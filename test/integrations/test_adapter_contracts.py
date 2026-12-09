@@ -20,6 +20,7 @@ from scripts.integrations.contracts import (
 from scripts.integrations.local_tracker import (
     LOCAL_TRACKER_BINDINGS,
     LocalTrackerAdapter,
+    LocalTrackerStore,
 )
 from scripts.integrations.publish import publish_artifact_idempotent
 
@@ -77,6 +78,59 @@ def _linear_config(client: FakeClient) -> dict[str, Any]:
 
 
 class AdapterContractTests(unittest.TestCase):
+    def test_local_write_retries_and_conflicts_preserve_the_original_records(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore({"projectRoot": directory})
+            story = store.create_work_item(
+                "user_story", "Counts", "", request_id="attempt-1"
+            )
+            same = store.create_work_item(
+                "user_story", "Counts", "", request_id="attempt-1"
+            )
+            self.assertEqual(story.id, same.id)
+            with self.assertRaises(IntegrationError) as collision:
+                store.create_work_item(
+                    "user_story", "Changed", "", request_id="attempt-1"
+                )
+            self.assertEqual(collision.exception.code, "request_conflict")
+            version = story.provider_data["version"]
+            child = store.create_work_item("task", "Count tasks", "", story.key)
+            edited = store.update_work_item(
+                story.key, {"title": "Count all tasks"}, version
+            )
+            self.assertEqual(edited.id, story.id)
+            with self.assertRaises(IntegrationError) as stale:
+                store.update_work_item(story.id, {"title": "Stale edit"}, version)
+            self.assertEqual(stale.exception.code, "stale_work_item")
+            with self.assertRaises(IntegrationError) as parent:
+                store.update_work_item(story.id, {"parent": child.key})
+            self.assertEqual(parent.exception.code, "invalid_parent")
+            first = store.publish_artifact(
+                story.id, "requirements", "Counts", "Body\r\n", "r1"
+            )
+            same = store.publish_artifact(
+                story.key, "requirements", "Counts", "Body\r\n", "r1"
+            )
+            self.assertEqual(first.id, same.id)
+            self.assertEqual(same.outcome, "reused")
+            for title, body in [("Counts", "Changed"), ("New title", "Body\r\n")]:
+                with self.assertRaises(IntegrationError) as artifact:
+                    store.publish_artifact(story.id, "requirements", title, body, "r1")
+                self.assertEqual(artifact.exception.code, "artifact_conflict")
+            self.assertEqual(
+                store.list_artifacts(story.id)[0].provider_data["content"], "Body\r\n"
+            )
+            digest_revision = "sha256:" + "a" * 64
+            digest = store.publish_artifact(
+                story.id, "approved-design", "Counts", "Text", digest_revision
+            )
+            self.assertEqual(digest.revision, digest_revision)
+            self.assertEqual(digest.provider_data["content"], "Text")
+            self.assertEqual(
+                store.list_artifacts(story.id, "approved-design")[0].revision,
+                digest_revision,
+            )
+
     def test_local_tracker_persists_hierarchy_transitions_and_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

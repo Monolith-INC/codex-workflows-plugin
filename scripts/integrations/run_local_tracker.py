@@ -77,9 +77,14 @@ def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> An
                 args["title"],
                 args.get("description", ""),
                 args.get("parentRef"),
+                args.get("requestId"),
             )
         case "list_children":
             return store.list_children(args["ref"])
+        case "update_work_item":
+            return store.update_work_item(
+                args["ref"], args["changes"], args.get("expectedVersion")
+            )
         case "transition_work_item":
             return store.transition_work_item(args["ref"], args["state"])
         case "publish_artifact":

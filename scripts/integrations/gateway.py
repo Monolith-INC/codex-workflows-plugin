@@ -7,6 +7,7 @@ from typing import Any
 from .adapters import scm_adapter, tracker_adapter
 from .config import load_config, set_tracking_mode
 from .contracts import IntegrationError
+from .local_tracker import LocalTrackerAdapter
 
 TOOLS = [
     {
@@ -38,6 +39,7 @@ TOOLS = [
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "parentRef": {"type": "string"},
+                "requestId": {"type": "string", "minLength": 1},
             },
         },
     },
@@ -48,6 +50,19 @@ TOOLS = [
             "type": "object",
             "required": ["ref"],
             "properties": {"ref": {"type": "string"}},
+        },
+    },
+    {
+        "name": "tracker_update_work_item",
+        "description": "Edit a local work item.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "changes"],
+            "properties": {
+                "ref": {"type": "string"},
+                "changes": {"type": "object"},
+                "expectedVersion": {"type": "string"},
+            },
         },
     },
     {
@@ -194,6 +209,21 @@ def handle_call(
             case "tracker_search_work_items":
                 return tracker.search_work_items(args["query"], args.get("cursor"))
             case "tracker_create_work_item":
+                if "requestId" in args:
+                    if not isinstance(tracker, LocalTrackerAdapter):
+                        raise IntegrationError(
+                            "unsupported_capability",
+                            "Create request IDs require the local tracker.",
+                        )
+                    return _serialize(
+                        tracker.create_work_item_with_request(
+                            args["kind"],
+                            args["title"],
+                            args.get("description", ""),
+                            args.get("parentRef"),
+                            args["requestId"],
+                        )
+                    )
                 return _serialize(
                     tracker.create_work_item(
                         args["kind"],
@@ -204,6 +234,17 @@ def handle_call(
                 )
             case "tracker_list_children":
                 return [_serialize(item) for item in tracker.list_children(args["ref"])]
+            case "tracker_update_work_item":
+                if not isinstance(tracker, LocalTrackerAdapter):
+                    raise IntegrationError(
+                        "unsupported_capability",
+                        "Work-item edits require the local tracker.",
+                    )
+                return _serialize(
+                    tracker.update_work_item(
+                        args["ref"], args["changes"], args.get("expectedVersion")
+                    )
+                )
             case "tracker_transition_work_item":
                 return _serialize(
                     tracker.transition_work_item(args["ref"], args["state"])

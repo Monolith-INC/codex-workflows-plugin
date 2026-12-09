@@ -617,7 +617,7 @@ def _work_item(value: Any, mappings: dict[str, Any]) -> WorkItem:
         LogicalState(state),
         value.get("url"),
         str(value.get("description") or ""),
-        value.get("parentId"),
+        value.get("parentId", value.get("parent_id")),
         value,
     )
 
