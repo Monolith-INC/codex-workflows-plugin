@@ -62,6 +62,7 @@ def _iter_release_files(repo_root: Path) -> Iterable[Path]:
         repo_root / "pyproject.toml",
         repo_root / "requirements-dev.txt",
         repo_root / "docs" / "roadmap.md",
+        repo_root / "docs" / "markdown-local-tracker.md",
         repo_root / "docs" / "provider-neutral-workflow.md",
         repo_root / "CHANGELOG.md",
     }

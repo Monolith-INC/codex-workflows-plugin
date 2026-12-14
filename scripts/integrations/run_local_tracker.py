@@ -102,13 +102,89 @@ def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> An
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Local tracker MCP provider")
+    parser = argparse.ArgumentParser(
+        description="Local tracker MCP provider", allow_abbrev=False
+    )
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--root", default=".local-tracker")
-    args = parser.parse_args(argv)
-    store = LocalTrackerStore(
-        {"projectRoot": str(args.project_root.resolve()), "root": args.root}
+    parser.add_argument(
+        "--storage-format", choices=("json", "markdown"), default="json"
     )
+    parser.add_argument("--toolkit-executable", type=Path)
+    parser.add_argument(
+        "--lanes",
+        default=None,
+        help="JSON mapping from logical states to lane directory names",
+    )
+    parser.add_argument("--reconcile-board", action="store_true")
+    parser.add_argument("--reassign-collision", metavar="RELATIVE_PATH")
+    parser.add_argument("--import-manifest", type=Path)
+    parser.add_argument("--import-apply-digest")
+    parser.add_argument("--import-merge", action="append", default=[])
+    args = parser.parse_args(argv)
+    if (
+        sum(
+            bool(option)
+            for option in (
+                args.reconcile_board,
+                args.reassign_collision,
+                args.import_manifest,
+            )
+        )
+        > 1
+    ):
+        parser.error("Choose only one board or import operation.")
+    if (args.import_apply_digest or args.import_merge) and not args.import_manifest:
+        parser.error("Import options require --import-manifest.")
+    if (
+        args.import_manifest or args.reconcile_board or args.reassign_collision
+    ) and args.storage_format != "markdown":
+        parser.error("Board and import operations require Markdown storage.")
+    if args.import_manifest and not args.import_apply_digest:
+        candidate = (
+            Path(args.root)
+            if Path(args.root).is_absolute()
+            else args.project_root / args.root
+        )
+        if not candidate.is_dir():
+            parser.error("Import preview requires an existing configured board root.")
+    store = LocalTrackerStore(
+        {
+            "projectRoot": str(args.project_root.resolve()),
+            "root": args.root,
+            "readOnly": bool(args.import_manifest and not args.import_apply_digest),
+            "lanes": json.loads(args.lanes) if args.lanes else None,
+            "storageFormat": args.storage_format,
+            "toolkitExecutable": str(args.toolkit_executable or ""),
+        }
+    )
+    if args.reconcile_board or args.reassign_collision:
+        result = (
+            store.reconcile_markdown()
+            if args.reconcile_board
+            else store.reassign_markdown_collision(args.reassign_collision)
+        )
+        print(json.dumps(result, default=_json_default))
+        return 0
+    if args.import_manifest:
+        from scripts.integrations.board_import import apply_import, preview_import
+
+        manifest = json.loads(args.import_manifest.read_text(encoding="utf-8"))
+        result = (
+            apply_import(
+                store,
+                args.project_root.resolve(),
+                manifest,
+                args.import_apply_digest,
+                tuple(args.import_merge),
+            )
+            if args.import_apply_digest
+            else preview_import(
+                store, args.project_root.resolve(), manifest, tuple(args.import_merge)
+            )
+        )
+        print(json.dumps(result, default=_json_default))
+        return 0
     for line in sys.stdin:
         if line.strip():
             response = process_message(line, store)

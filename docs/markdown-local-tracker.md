@@ -1,0 +1,36 @@
+# Markdown local tracker (experimental)
+
+The local tracker defaults to JSON. The interactive installer offers Markdown as an opt-in, previews the board root, lane mapping, Git ignore policy and Toolkit readiness, and asks for a separate confirmation before installation.
+
+For noninteractive setup, first run the command below without the confirmation flag to review the preview. Then repeat it with `--confirm-markdown-tracker` to install:
+
+```sh
+python3 -m scripts.installer.bootstrap --dest /path/to/project --target all-agents \
+  --tracker local_tracker --scm github --local-tracker-format markdown \
+  --toolkit-executable /absolute/path/to/agile-backlog-toolkit/bin/agile-backlog-toolkit \
+  --local-tracker-root .local-tracker --local-tracker-storage committed
+```
+
+The default lane folders are `backlog`, `ready`, `in_progress`, `done`, and `canceled`. Set `--local-tracker-lanes` to a JSON object mapping each of those logical states to a unique, safe folder name to customize them. Use `--local-tracker-storage ignored` to keep the board local. The readiness check sends a shape request to `managed-artifact` and checks the response; it does not verify the Toolkit version.
+
+Install Agile Backlog Toolkit v0.13.0 separately. The provider invokes its `managed-artifact` shape and validate operations; it does not install or pin the toolkit. Markdown mode reads existing JSON records and writes new records as Markdown. Epic, Feature, and User Story use the released canonical templates. Task and Bug use the plugin’s supplied managed templates through the Toolkit’s User Story transport while retaining their tracker kinds. A Task requires a User Story or Bug parent. Project-selected templates are not supported.
+
+A Markdown item needs a nonempty, fully checked local `## Definition of Done` checklist before a normal transition to Done. Checklists in quotations, comments, and fenced examples do not count. Edit the item to record the evidence. JSON transitions retain their existing behavior.
+
+Markdown records carry tracker-owned metadata; preserve it when editing the document. Run the provider with `--reconcile-board` to reconcile title and manual lane edits and repair resolved links. Run it with `--reassign-collision RELATIVE_PATH` to assign a new ID to a selected duplicate. Supply the same `--project-root`, `--root`, `--storage-format markdown`, `--toolkit-executable`, and `--lanes` values used by the installed provider. An incomplete manual move to Done remains pending until the local checklist passes. A journal resumes an interrupted board mutation under the board lock; an external edit that conflicts with a pending mutation requires manual reconciliation.
+
+Older imported records whose source is not isolated remain pending. Separate the source into the Toolkit’s quoted provenance block and review the local checklist before clearing `source_copy_pending` or merging the item. Existing unmarked notes remain untouched until selected for explicit import. Markdown import supports scalar frontmatter; unsupported YAML is reported as unresolved for review.
+
+To run the managed-artifact integration tests, set `AGILE_BACKLOG_TOOLKIT_EXECUTABLE` to the toolkit executable and run `python3 -m unittest test.test_markdown_local_tracker`.
+
+## Controlled import
+
+Use an explicit manifest to select up to 200 local files or remote tracker references. Each item has exactly one `file` (a project-relative Markdown or JSON path) or `tracker` reference. Optional `kind` overrides a file's kind, `attachments` lists project-relative attachment files, and `local_parent` selects an existing board key. For example:
+
+```json
+{"scope":"stable-scope","items":[{"file":"notes/story.md","kind":"user_story","attachments":["notes/context.pdf"]},{"tracker":"123","local_parent":"STORY-0001"}]}
+```
+
+A remote source must be configured by trusted project configuration: `tracker.importSources["stable-scope"]` must contain an `adapter` of `azure_devops` or `linear` and a matching `scope`. A matching primary remote tracker can also supply the source. Select sources explicitly; the importer does not discover them automatically.
+
+Pass `--import-manifest PATH` to the local tracker launcher to preview. Review the returned `approval_digest`, then apply the same manifest with `--import-apply-digest DIGEST`. Repeat `--import-merge SELECTION` with a selected file path or tracker ID for merge selections; the same selections must be used for preview and apply. Keep the source files and manifest unchanged between those steps.

@@ -225,6 +225,10 @@ template, and tracking mode. A representative local-tracker setup looks like:
 
 **Trackers:** Linear, Azure DevOps Boards, local tracker. **SCM:** GitHub (`gh`), Azure Repos (MCP).
 
+### Markdown tracker setup
+
+JSON remains the default. To opt into Markdown, install Agile Backlog Toolkit v0.13.0 separately and select Markdown in the interactive installer. The installer previews the board root, lane folders, sharing policy, and Toolkit readiness and asks for separate confirmation. For noninteractive setup, run `python3 -m scripts.installer.bootstrap --dest /path/to/project --tracker local_tracker --scm github --local-tracker-format markdown --toolkit-executable /absolute/path/to/agile-backlog-toolkit/bin/agile-backlog-toolkit` once to preview, then repeat it with `--confirm-markdown-tracker`. Set `--local-tracker-root`, `--local-tracker-storage` (`committed` or `ignored`), and `--local-tracker-lanes` (a JSON mapping of the five logical states to folder names) as needed. The readiness check does not verify the Toolkit version. See the [Markdown tracker guide](docs/markdown-local-tracker.md) for reconciliation, recovery, and import instructions.
+
 ### Local tracker
 
 The local tracker is a first-class tracker adapter for teams or repositories

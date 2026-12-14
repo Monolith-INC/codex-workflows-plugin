@@ -160,6 +160,187 @@ def wire_orchestrator_mcp(install_dir: Path, project_dest: Path) -> bool:
     return True
 
 
+DEFAULT_MARKDOWN_LANES = {
+    state: state for state in ("backlog", "ready", "in_progress", "done", "canceled")
+}
+
+
+def markdown_preview(
+    project_dest: Path,
+    root: str,
+    policy: str,
+    toolkit: str,
+    lanes: dict,
+    runtime_dir: Path | None = None,
+) -> str:
+    """Validate and describe Markdown setup before any installer writes."""
+    relative = Path(root)
+    if (
+        relative.is_absolute()
+        or not root
+        or ".." in relative.parts
+        or ".git" in relative.parts
+        or root in (".", "")
+        or relative.as_posix() != root
+        or any(char in root for char in "\n\r\\*?[]#! ")
+    ):
+        raise ValueError("Markdown board root must be a project-relative directory")
+    board = (project_dest / relative).resolve()
+    runtime = (runtime_dir or default_install_dir(project_dest)).resolve()
+    git_dir = (project_dest / ".git").resolve()
+    if not board.is_relative_to(project_dest.resolve()):
+        raise ValueError("Markdown board root must stay inside the project")
+    if board.is_relative_to(runtime) or runtime.is_relative_to(board):
+        raise ValueError("Markdown board root must not overlap the runtime directory")
+    if board.is_relative_to(git_dir) or git_dir.is_relative_to(board):
+        raise ValueError("Markdown board root must not overlap .git")
+    if not isinstance(lanes, dict) or set(lanes) != set(DEFAULT_MARKDOWN_LANES):
+        raise ValueError("Lanes must map every logical state exactly once")
+    if any(
+        not isinstance(value, str)
+        or value in ("", ".", "..", "artifacts")
+        or Path(value).name != value
+        or "/" in value
+        or "\\" in value
+        for value in lanes.values()
+    ) or len({value.casefold() for value in lanes.values()}) != len(lanes):
+        raise ValueError("Lane folders must be unique, safe single directory names")
+    if any(
+        not (project_dest / relative / folder)
+        .resolve()
+        .is_relative_to((project_dest / relative).resolve())
+        for folder in lanes.values()
+    ):
+        raise ValueError("Lane folders must stay inside the board root")
+    components = [
+        project_dest.joinpath(*relative.parts[:i])
+        for i in range(1, len(relative.parts) + 1)
+    ]
+    directories = [
+        board,
+        *(board / name for name in lanes.values()),
+        board / "artifacts",
+    ]
+    if any(
+        path.is_symlink()
+        for path in components
+        + [project_dest / relative / name for name in (*lanes.values(), "artifacts")]
+    ):
+        raise ValueError("Board and lane paths must not contain symlinks")
+    if any(path.exists() and not path.is_dir() for path in components + directories):
+        raise ValueError("Board, lanes, and artifacts must be directories")
+    if len({path.resolve() for path in directories}) != len(directories):
+        raise ValueError(
+            "Board, lanes, and artifacts must resolve to distinct directories"
+        )
+    if (project_dest / ".gitignore").is_symlink():
+        raise ValueError("Project .gitignore must not be a symlink")
+    if policy == "ignored" and project_dest.is_dir():
+        try:
+            repo = subprocess.run(
+                ["git", "-C", str(project_dest), "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if repo.returncode == 0:
+                tracked = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(project_dest),
+                        "ls-files",
+                        "--cached",
+                        "--",
+                        root + "/",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if tracked.returncode != 0:
+                    raise ValueError("Could not check tracked board files")
+                if tracked.stdout:
+                    raise ValueError(
+                        "Cannot ignore board: Git already tracks files under its root"
+                    )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"Could not check tracked board files: {exc}") from exc
+    executable = Path(toolkit).expanduser()
+    if (
+        not executable.is_absolute()
+        or not executable.is_file()
+        or not os.access(executable, os.X_OK)
+    ):
+        raise ValueError("Toolkit executable must be an absolute executable file")
+    try:
+        check = subprocess.run(
+            [str(executable), "managed-artifact"],
+            input=json.dumps(
+                {
+                    "operation": "shape",
+                    "item": {
+                        "id": "1",
+                        "type": "Feature",
+                        "title": "Readiness",
+                        "state": "ready",
+                        "language": "en",
+                        "fields": {},
+                    },
+                    "template": "## Goal\n\nTest\n",
+                }
+            ),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        response = json.loads(check.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        raise ValueError(f"Toolkit readiness check failed: {exc}") from exc
+    if (
+        check.returncode != 0
+        or not isinstance(response, dict)
+        or response.get("ok") is not True
+        or not isinstance(response.get("filename"), str)
+        or not response["filename"].endswith(".md")
+        or not isinstance(response.get("document"), str)
+        or not response["document"].startswith("---\n")
+    ):
+        raise ValueError("Toolkit managed-artifact shape response is invalid")
+    try:
+        ignored = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(project_dest),
+                "check-ignore",
+                "-v",
+                "--no-index",
+                "--",
+                root.rstrip("/") + "/",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        ignore_detail = (
+            ignored.stdout.strip()
+            if ignored.returncode == 0
+            else (
+                "no existing matching rule"
+                if ignored.returncode == 1
+                else "unavailable"
+            )
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        ignore_detail = "unavailable"
+    return (
+        f"Markdown board preview\n  Root: {project_dest / relative}\n"
+        f"  Lanes: {json.dumps(lanes, sort_keys=True)}\n"
+        f"  Sharing: {policy}; existing Git ignore: {ignore_detail}\n  Toolkit: {executable} (managed-artifact available; version not verified)"
+    )
+
+
 def configure_integrations(
     project_dest: Path,
     *,
@@ -171,6 +352,7 @@ def configure_integrations(
     discover: bool = True,
     confirm_mappings: dict | None = None,
     runtime_dir: Path | None = None,
+    markdown_options: dict | None = None,
 ) -> Path:
     """Write provider-neutral setup while keeping provider details adapter-owned."""
     from scripts.integrations.discovery import (
@@ -216,6 +398,24 @@ def configure_integrations(
     payload = _with_local_tracker_transport(
         payload, project_dest=project_dest, runtime_dir=runtime_dir
     )
+
+    if markdown_options is not None:
+        tracker_cfg = dict(payload["tracker"])
+        tracker_cfg.update(markdown_options)
+        tracker_cfg["connection"] = _local_tracker_connection(
+            project_dest, runtime_dir, tracker_cfg["root"]
+        )
+        tracker_cfg["connection"]["args"].extend(
+            [
+                "--storage-format",
+                "markdown",
+                "--toolkit-executable",
+                tracker_cfg["toolkitExecutable"],
+                "--lanes",
+                json.dumps(tracker_cfg["lanes"], sort_keys=True),
+            ]
+        )
+        payload["tracker"] = tracker_cfg
 
     tracker_cfg = payload["tracker"]
     scm_cfg = payload["scm"]
@@ -395,36 +595,48 @@ def _local_tracker_bindings() -> dict[str, str]:
 def _initialize_local_tracker(project_dest: Path, tracker: dict) -> None:
     root = project_dest / str(tracker.get("root") or ".local-tracker")
     root.mkdir(parents=True, exist_ok=True)
-    for state in ("backlog", "ready", "in_progress", "done", "canceled", "artifacts"):
+    for state in (
+        *((tracker.get("lanes") or DEFAULT_MARKDOWN_LANES).values()),
+        "artifacts",
+    ):
         (root / state).mkdir(exist_ok=True)
     _set_local_tracker_ignore(
-        project_dest, str(tracker.get("storagePolicy") or "committed") == "ignored"
+        project_dest,
+        str(tracker.get("storagePolicy") or "committed") == "ignored",
+        str(tracker.get("root") or ".local-tracker"),
     )
 
 
-def _set_local_tracker_ignore(project_dest: Path, ignored: bool) -> None:
+def _set_local_tracker_ignore(
+    project_dest: Path, ignored: bool, root: str = ".local-tracker"
+) -> None:
     path = project_dest / ".gitignore"
     start = "# codex-workflows-plugin local tracker (managed)"
-    entry = ".local-tracker/"
+    entry = "/" + root.rstrip("/") + "/"
     existing = path.read_text(encoding="utf-8") if path.is_file() else ""
-    lines = existing.splitlines()
-    filtered: list[str] = []
-    skip_next = False
-    for line in lines:
-        if line == start:
-            skip_next = True
-            continue
-        if skip_next and line == entry:
-            skip_next = False
-            continue
-        skip_next = False
-        filtered.append(line)
+    lines = existing.splitlines(keepends=True)
+    # Remove only the exact managed pair for this root, preserving unrelated bytes.
+    legacy = root.rstrip("/") + "/"
+    indexes = {
+        i
+        for i in range(len(lines) - 1)
+        if lines[i].strip() == start and lines[i + 1].strip() in (entry, legacy)
+    }
+    retained = "".join(
+        line
+        for i, line in enumerate(lines)
+        if i not in indexes and i - 1 not in indexes
+    )
+    content = retained
     if ignored:
-        if filtered and filtered[-1]:
-            filtered.append("")
-        filtered.extend((start, entry))
-    content = "\n".join(filtered).rstrip() + "\n" if filtered else ""
-    if content or path.exists():
+        content += (
+            ("\n" if content and not content.endswith("\n") else "")
+            + start
+            + "\n"
+            + entry
+            + "\n"
+        )
+    if content != existing:
         path.write_text(content, encoding="utf-8")
 
 
@@ -943,6 +1155,17 @@ def main() -> int:
         help="Whether local tracker records are committed or ignored.",
     )
     parser.add_argument(
+        "--local-tracker-format", choices=("json", "markdown"), default="json"
+    )
+    parser.add_argument("--local-tracker-root", default=".local-tracker")
+    parser.add_argument("--toolkit-executable", default="")
+    parser.add_argument(
+        "--local-tracker-lanes",
+        default=json.dumps(DEFAULT_MARKDOWN_LANES),
+        help="JSON logical-state to folder mapping",
+    )
+    parser.add_argument("--confirm-markdown-tracker", action="store_true")
+    parser.add_argument(
         "--scm", choices=("github", "azure_repos"), help="SCM adapter to configure."
     )
     parser.add_argument(
@@ -995,6 +1218,67 @@ def main() -> int:
         if args.install_dir
         else default_install_dir(dest_path).resolve()
     )
+
+    markdown_options = None
+    if not args.uninstall:
+        if args.integration_config is not None:
+            try:
+                source_config = json.loads(
+                    args.integration_config.read_text(encoding="utf-8")
+                )
+                source_tracker = source_config.get("tracker", {})
+                source_args = (source_tracker.get("connection") or {}).get("args", [])
+                if source_tracker.get("storageFormat") == "markdown" or any(
+                    value == "--storage-format=markdown"
+                    or (
+                        value == "--storage-format"
+                        and index + 1 < len(source_args)
+                        and source_args[index + 1] == "markdown"
+                    )
+                    for index, value in enumerate(source_args)
+                ):
+                    raise ValueError(
+                        "Markdown integration configs are not supported; use explicit Markdown setup flags"
+                    )
+            except (OSError, ValueError, AttributeError) as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+        if args.local_tracker_format == "markdown":
+            if args.tracker != "local_tracker" or args.integration_config is not None:
+                print(
+                    "error: Markdown setup requires --tracker local_tracker without --integration-config",
+                    file=sys.stderr,
+                )
+                return 1
+            try:
+                lanes = json.loads(args.local_tracker_lanes)
+                preview = markdown_preview(
+                    dest_path,
+                    args.local_tracker_root,
+                    args.local_tracker_storage,
+                    args.toolkit_executable,
+                    lanes,
+                    install_dir,
+                )
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 1
+            print(preview)
+            if not args.confirm_markdown_tracker:
+                print(
+                    "error: explicit --confirm-markdown-tracker is required after reviewing the preview",
+                    file=sys.stderr,
+                )
+                return 1
+            markdown_options = {
+                "storageFormat": "markdown",
+                "root": args.local_tracker_root,
+                "storagePolicy": args.local_tracker_storage,
+                "toolkitExecutable": str(
+                    Path(args.toolkit_executable).expanduser().resolve()
+                ),
+                "lanes": lanes,
+            }
 
     zip_path: Path | None = None
     if args.zip:
@@ -1096,6 +1380,7 @@ def main() -> int:
                     tracker_scope=args.tracker_scope,
                     discover=not args.skip_discovery,
                     runtime_dir=install_dir,
+                    markdown_options=markdown_options,
                 )
             if args.tracker == "local_tracker":
                 payload = json.loads(config_path.read_text(encoding="utf-8"))
