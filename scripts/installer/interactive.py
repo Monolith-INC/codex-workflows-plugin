@@ -68,6 +68,10 @@ class WizardAnswers:
     scm: str = "github"
     tracker_scope: str = ""
     local_tracker_storage: str = "committed"
+    local_tracker_format: str = "json"
+    local_tracker_root: str = ".local-tracker"
+    toolkit_executable: str = ""
+    local_tracker_lanes: dict | None = None
     branch_template: str = "{category}/{key}-{slug}"
     confirmed_mappings: dict | None = None
 
@@ -217,12 +221,11 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
     while dest is None:
         raw = _ask(io, "Project destination path", default=str(cwd))
         candidate = Path(raw).expanduser().resolve()
-        if not candidate.exists():
-            if _ask_yes_no(io, f"{candidate} does not exist. Create it?", default=True):
-                candidate.mkdir(parents=True, exist_ok=True)
-            else:
-                continue
-        if not candidate.is_dir():
+        if not candidate.exists() and not _ask_yes_no(
+            io, f"{candidate} does not exist. Create it?", default=True
+        ):
+            continue
+        if candidate.exists() and not candidate.is_dir():
             _print(io, "Destination must be a directory.")
             continue
         looks_like, found = detect_software_project(candidate)
@@ -264,6 +267,10 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
     )
     tracker_scope = ""
     local_tracker_storage = "committed"
+    local_tracker_format = "json"
+    local_tracker_root = ".local-tracker"
+    toolkit_executable = ""
+    local_tracker_lanes = None
     if tracker == "local_tracker":
         local_tracker_storage = _ask_choice(
             io,
@@ -274,6 +281,43 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
             ],
             default="committed",
         )
+        local_tracker_format = _ask_choice(
+            io,
+            "Which local tracker format?",
+            [("json", "JSON (default)"), ("markdown", "Markdown (opt in)")],
+            default="json",
+        )
+        if local_tracker_format == "markdown":
+            from scripts.installer.bootstrap import (
+                DEFAULT_MARKDOWN_LANES,
+                markdown_preview,
+            )
+
+            local_tracker_root = _ask(
+                io, "Project-relative board root", default=".local-tracker"
+            )
+            toolkit_executable = _ask(
+                io, "Absolute Agile Backlog Toolkit executable path", default=""
+            )
+            lanes_text = _ask(
+                io, "Lane mapping as JSON", default=json.dumps(DEFAULT_MARKDOWN_LANES)
+            )
+            try:
+                local_tracker_lanes = json.loads(lanes_text)
+                _print(
+                    io,
+                    markdown_preview(
+                        dest,
+                        local_tracker_root,
+                        local_tracker_storage,
+                        toolkit_executable,
+                        local_tracker_lanes,
+                    ),
+                )
+            except ValueError as exc:
+                raise SystemExit(f"Markdown setup unavailable: {exc}") from exc
+            if not _ask_yes_no(io, "Confirm Markdown tracker setup?", default=False):
+                raise SystemExit("Cancelled Markdown tracker setup.")
     else:
         tracker_scope = _ask(
             io,
@@ -330,6 +374,10 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
         scm=scm,
         tracker_scope=tracker_scope,
         local_tracker_storage=local_tracker_storage,
+        local_tracker_format=local_tracker_format,
+        local_tracker_root=local_tracker_root,
+        toolkit_executable=toolkit_executable,
+        local_tracker_lanes=local_tracker_lanes,
         branch_template=branch_template,
         confirmed_mappings=presets,
     )
@@ -365,6 +413,20 @@ def run_bootstrap(
         )
         if answers.tracker == "local_tracker":
             argv.extend(["--local-tracker-storage", answers.local_tracker_storage])
+            if answers.local_tracker_format == "markdown":
+                argv.extend(
+                    [
+                        "--local-tracker-format",
+                        "markdown",
+                        "--local-tracker-root",
+                        answers.local_tracker_root,
+                        "--toolkit-executable",
+                        answers.toolkit_executable,
+                        "--local-tracker-lanes",
+                        json.dumps(answers.local_tracker_lanes),
+                        "--confirm-markdown-tracker",
+                    ]
+                )
         if answers.tracker_scope:
             argv.extend(["--tracker-scope", answers.tracker_scope])
     if install_dir is not None:

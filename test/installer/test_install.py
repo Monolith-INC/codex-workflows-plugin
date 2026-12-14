@@ -537,3 +537,371 @@ class TestStandaloneBootstrapZipInstall(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMarkdownSetup(unittest.TestCase):
+    def test_preview_and_confirmation_before_any_write(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toolkit = root / "toolkit"
+            toolkit.write_text(
+                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'filename': 'feature.md', 'document': '---\\nbody'}))\n"
+            )
+            toolkit.chmod(0o755)
+            dest = root / "project"
+            dest.mkdir()
+            (dest / ".gitignore").write_text("unrelated\n")
+            command = [
+                sys.executable,
+                "-m",
+                "scripts.installer.bootstrap",
+                "--dest",
+                str(dest),
+                "--tracker",
+                "local_tracker",
+                "--scm",
+                "github",
+                "--skip-discovery",
+                "--local-tracker-format",
+                "markdown",
+                "--toolkit-executable",
+                str(toolkit),
+                "--local-tracker-root",
+                "board",
+                "--local-tracker-storage",
+                "ignored",
+                "--local-tracker-lanes",
+                json.dumps(
+                    {
+                        "backlog": "ideas",
+                        "ready": "ready",
+                        "in_progress": "doing",
+                        "done": "done",
+                        "canceled": "canceled",
+                    }
+                ),
+            ]
+            preview = subprocess.run(
+                command, cwd=PLUGIN_ROOT, capture_output=True, text=True
+            )
+            self.assertNotEqual(preview.returncode, 0)
+            self.assertIn("ideas", preview.stdout)
+            self.assertEqual(list(dest.iterdir()), [dest / ".gitignore"])
+            result = subprocess.run(
+                command + ["--confirm-markdown-tracker"],
+                cwd=PLUGIN_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = json.loads(
+                (dest / ".codex-workflows/integrations.json").read_text()
+            )
+            self.assertEqual(config["tracker"]["lanes"]["in_progress"], "doing")
+            self.assertIn("--lanes", config["tracker"]["connection"]["args"])
+            self.assertTrue((dest / "board/ideas").is_dir())
+            self.assertEqual(
+                (dest / ".gitignore").read_text(),
+                "unrelated\n# codex-workflows-plugin local tracker (managed)\n/board/\n",
+            )
+
+    def test_rejects_unsafe_lane_and_root(self):
+        from scripts.installer.bootstrap import DEFAULT_MARKDOWN_LANES, markdown_preview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                markdown_preview(
+                    Path(tmp),
+                    "../outside",
+                    "committed",
+                    "/bin/true",
+                    DEFAULT_MARKDOWN_LANES,
+                )
+            with self.assertRaises(ValueError):
+                markdown_preview(
+                    Path(tmp),
+                    "board",
+                    "committed",
+                    "/bin/true",
+                    {**DEFAULT_MARKDOWN_LANES, "done": "../other"},
+                )
+
+    def test_json_upgrade_preserves_existing_integration_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / ".codex-workflows"
+            dest.mkdir()
+            original = '{"tracker":{"adapter":"local_tracker","custom":"unchanged"}}\n'
+            (dest / "integrations.json").write_text(original)
+            install_from_source(PLUGIN_ROOT, dest)
+            self.assertEqual((dest / "integrations.json").read_text(), original)
+
+    def test_overlapping_runtime_is_rejected_without_writes(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            board = dest / ".codex-workflows" / "board"
+            board.mkdir(parents=True)
+            original = board / "notes.md"
+            original.write_text("preserve this\n")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.installer.bootstrap",
+                    "--dest",
+                    str(dest),
+                    "--tracker",
+                    "local_tracker",
+                    "--scm",
+                    "github",
+                    "--local-tracker-format",
+                    "markdown",
+                    "--local-tracker-root",
+                    ".codex-workflows/board",
+                    "--toolkit-executable",
+                    "/bin/true",
+                    "--confirm-markdown-tracker",
+                ],
+                cwd=PLUGIN_ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("overlap", result.stderr)
+            self.assertEqual(original.read_text(), "preserve this\n")
+            self.assertEqual(list(board.iterdir()), [original])
+
+    def test_markdown_runtime_upgrade_keeps_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / ".codex-workflows"
+            dest.mkdir()
+            original = (
+                json.dumps(
+                    {
+                        "tracker": {
+                            "adapter": "local_tracker",
+                            "storageFormat": "markdown",
+                            "lanes": {"done": "finished"},
+                            "connection": {"args": ["--storage-format", "markdown"]},
+                        }
+                    }
+                )
+                + "\n"
+            )
+            (dest / "integrations.json").write_text(original)
+            install_from_source(PLUGIN_ROOT, dest)
+            self.assertEqual((dest / "integrations.json").read_text(), original)
+
+    def test_preflight_rejects_invalid_paths_and_unready_toolkit(self):
+        from scripts.installer.bootstrap import DEFAULT_MARKDOWN_LANES, markdown_preview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "readiness"):
+                markdown_preview(
+                    root, "board", "committed", "/bin/true", DEFAULT_MARKDOWN_LANES
+                )
+            for bad in ("./board", "board/"):
+                with self.assertRaises(ValueError):
+                    markdown_preview(
+                        root, bad, "committed", "/bin/true", DEFAULT_MARKDOWN_LANES
+                    )
+            (root / "board").mkdir()
+            (root / "board" / "ready").write_text("notes")
+            with self.assertRaisesRegex(ValueError, "directories"):
+                markdown_preview(
+                    root, "board", "committed", "/bin/true", DEFAULT_MARKDOWN_LANES
+                )
+            (root / "board" / "done").symlink_to(
+                root / "board", target_is_directory=True
+            )
+            with self.assertRaisesRegex(ValueError, "symlinks"):
+                markdown_preview(
+                    root, "board", "committed", "/bin/true", DEFAULT_MARKDOWN_LANES
+                )
+
+    def test_ignored_board_rejects_tracked_files_without_modifying_index(self):
+        import subprocess
+
+        from scripts.installer.bootstrap import DEFAULT_MARKDOWN_LANES, markdown_preview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "board").mkdir()
+            (root / "board" / "notes.md").write_text("keep")
+            subprocess.run(
+                ["git", "-C", str(root), "add", "board/notes.md"], check=True
+            )
+            before = (root / ".git" / "index").read_bytes()
+            with self.assertRaisesRegex(ValueError, "already tracks"):
+                markdown_preview(
+                    root, "board", "ignored", "/bin/true", DEFAULT_MARKDOWN_LANES
+                )
+            self.assertEqual((root / ".git" / "index").read_bytes(), before)
+
+    def test_symlinked_gitignore_is_rejected(self):
+        from scripts.installer.bootstrap import DEFAULT_MARKDOWN_LANES, markdown_preview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".gitignore").symlink_to(root / "outside")
+            with self.assertRaisesRegex(ValueError, "gitignore"):
+                markdown_preview(
+                    root, "board", "ignored", "/bin/true", DEFAULT_MARKDOWN_LANES
+                )
+
+    def test_interactive_decline_does_not_create_destination(self):
+        import io
+        from unittest.mock import patch
+
+        from scripts.installer.interactive import WizardIO, collect_answers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "new-project"
+            console = WizardIO(stdin=io.StringIO(), stdout=io.StringIO())
+            with (
+                patch(
+                    "scripts.installer.interactive._ask_choice",
+                    side_effect=[
+                        "install",
+                        "all-agents",
+                        "local_tracker",
+                        "committed",
+                        "markdown",
+                    ],
+                ),
+                patch(
+                    "scripts.installer.interactive._ask",
+                    side_effect=[
+                        str(dest),
+                        ".local-tracker",
+                        "/bin/true",
+                        json.dumps(
+                            {
+                                "backlog": "backlog",
+                                "ready": "ready",
+                                "in_progress": "in_progress",
+                                "done": "done",
+                                "canceled": "canceled",
+                            }
+                        ),
+                    ],
+                ),
+                patch(
+                    "scripts.installer.interactive._ask_yes_no",
+                    side_effect=[True, True, False],
+                ),
+                patch(
+                    "scripts.installer.bootstrap.markdown_preview",
+                    return_value="preview",
+                ),
+                self.assertRaises(SystemExit),
+            ):
+                collect_answers(console, cwd=root)
+            self.assertFalse(dest.exists())
+
+    def test_config_markdown_flag_forms_require_explicit_setup(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            dest = root / "project"
+            payload = {
+                "schemaVersion": 1,
+                "branchTemplate": "{key}",
+                "tracker": {
+                    "adapter": "local_tracker",
+                    "connection": {"command": "python3", "args": []},
+                },
+                "scm": {"adapter": "github"},
+            }
+            command = [
+                sys.executable,
+                "-m",
+                "scripts.installer.bootstrap",
+                "--dest",
+                str(dest),
+                "--integration-config",
+                str(config),
+                "--skip-discovery",
+            ]
+            for args in (
+                ["--storage-format=markdown"],
+                ["--storage-format", "markdown"],
+            ):
+                payload["tracker"]["connection"]["args"] = args
+                config.write_text(json.dumps(payload))
+                result = subprocess.run(
+                    command, cwd=PLUGIN_ROOT, capture_output=True, text=True
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(dest.exists())
+            payload["tracker"]["connection"]["args"] = ["markdown"]
+            config.write_text(json.dumps(payload))
+            result = subprocess.run(
+                command, cwd=PLUGIN_ROOT, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_casefolded_lanes_rejected_before_writes(self):
+        from scripts.installer.bootstrap import DEFAULT_MARKDOWN_LANES, markdown_preview
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "unique"):
+                markdown_preview(
+                    root,
+                    "board",
+                    "committed",
+                    "/bin/true",
+                    {**DEFAULT_MARKDOWN_LANES, "backlog": "Ready"},
+                )
+            self.assertEqual(list(root.iterdir()), [])
+
+    def test_home_toolkit_path_is_persisted_as_absolute(self):
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toolkit = root / "toolkit"
+            toolkit.write_text(
+                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'ok': True, 'filename': 'feature.md', 'document': '---\\nbody'}))\n"
+            )
+            toolkit.chmod(0o755)
+            dest = root / "project"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "scripts.installer.bootstrap",
+                    "--dest",
+                    str(dest),
+                    "--tracker",
+                    "local_tracker",
+                    "--scm",
+                    "github",
+                    "--skip-discovery",
+                    "--local-tracker-format",
+                    "markdown",
+                    "--toolkit-executable",
+                    "~/toolkit",
+                    "--confirm-markdown-tracker",
+                ],
+                cwd=PLUGIN_ROOT,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "HOME": str(root)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            tracker = json.loads(
+                (dest / ".codex-workflows/integrations.json").read_text()
+            )["tracker"]
+            self.assertEqual(tracker["toolkitExecutable"], str(toolkit.resolve()))
+            self.assertIn(str(toolkit.resolve()), tracker["connection"]["args"])
