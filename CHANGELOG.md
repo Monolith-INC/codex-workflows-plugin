@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.27
+
+### Markdown local tracker
+
+- Added opt-in Markdown board setup with a preview and explicit confirmation. Existing JSON projects retain their storage format.
+- Added shared numeric IDs, lane and link reconciliation, and recovery for interrupted board writes.
+- Added preview and apply for selected Markdown, JSON, and configured provider imports, with source provenance and attachment preservation.
+- The local Definition of Done requires local checklist evidence. Older imports with uncertain provenance stay pending for review.
+
 ## 0.5.26
 
 ### Stacked feature landing
