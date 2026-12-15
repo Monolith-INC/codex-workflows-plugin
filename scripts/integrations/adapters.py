@@ -30,6 +30,12 @@ class TrackerAdapter(ABC):
     @abstractmethod
     def get_work_item(self, ref: str) -> WorkItem: ...
 
+    def get_activation_item(self, ref: str) -> WorkItem:
+        """Require explicit identity, hierarchy and state at the activation boundary."""
+        return _work_item(
+            self.get_work_item(ref).provider_data, self.mappings, strict=True
+        )
+
     @abstractmethod
     def search_work_items(
         self, query: str, cursor: str | None = None
@@ -42,6 +48,12 @@ class TrackerAdapter(ABC):
 
     @abstractmethod
     def transition_work_item(self, ref: str, state: str) -> WorkItem: ...
+
+    def can_activate_work_items(self) -> bool:
+        return bool(self.bindings.get("transition_work_item"))
+
+    def activate_work_item(self, item: WorkItem) -> None:
+        self.transition_work_item(item.id, LogicalState.IN_PROGRESS.value)
 
     @abstractmethod
     def publish_artifact(
@@ -190,6 +202,85 @@ class LinearTrackerAdapter(TrackerAdapter):
 
 
 class AzureDevOpsTrackerAdapter(TrackerAdapter):
+    def get_activation_item(self, ref: str) -> WorkItem:
+        from .tracker_bindings import native_azure_work_items, read_tracker_item
+
+        if native_azure_work_items(self):
+            item = read_tracker_item(self, ref)
+            if type(item.provider_data.get("rev")) is not int:
+                raise IntegrationError(
+                    "activation_hierarchy", "Azure did not return a work-item revision."
+                )
+            return _work_item(item.provider_data, self.mappings, strict=True)
+        item = super().get_activation_item(ref)
+        project = self.config.get("project")
+        fields = item.provider_data.get("fields")
+        actual = fields.get("System.TeamProject") if isinstance(fields, dict) else None
+        if project and (
+            not isinstance(actual, str) or actual.casefold() != str(project).casefold()
+        ):
+            raise IntegrationError(
+                "source_scope_mismatch",
+                "Azure did not return a work item in the configured project.",
+            )
+        return item
+
+    def _activation_writer(self) -> str | None:
+        from .tracker_bindings import native_azure_work_items
+
+        if not native_azure_work_items(self):
+            return None
+        return next(
+            (
+                binding
+                for binding in ("update_work_item", "transition_work_item")
+                if self.bindings.get(binding) == "wit_work_item_write"
+            ),
+            None,
+        )
+
+    def can_activate_work_items(self) -> bool:
+        from .tracker_bindings import native_azure_work_items
+
+        return (
+            bool(self._activation_writer())
+            if native_azure_work_items(self)
+            else super().can_activate_work_items()
+        )
+
+    def activate_work_item(self, item: WorkItem) -> None:
+        from .tracker_bindings import (
+            azure_item_id,
+            azure_project,
+            native_azure_work_items,
+        )
+
+        if not native_azure_work_items(self):
+            return super().activate_work_item(item)
+        binding = self._activation_writer()
+        revision = item.provider_data.get("rev")
+        if binding is None or type(revision) is not int:
+            raise IntegrationError(
+                "unsupported_capability",
+                "Azure activation requires the scoped writer and a work-item revision.",
+            )
+        self._call(
+            binding,
+            {
+                "action": "update",
+                "id": azure_item_id(item.id),
+                "project": azure_project(self),
+                "updates": [
+                    {"op": "test", "path": "/rev", "value": revision},
+                    {
+                        "op": "add",
+                        "path": "/fields/System.State",
+                        "value": self._provider_state(LogicalState.IN_PROGRESS.value),
+                    },
+                ],
+            },
+        )
+
     def get_work_item(self, ref: str) -> WorkItem:
         return _work_item(
             self._call(
@@ -592,11 +683,25 @@ def _page(value: Any, mappings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _work_item(value: Any, mappings: dict[str, Any]) -> WorkItem:
+def _work_item(
+    value: Any, mappings: dict[str, Any], *, strict: bool = False
+) -> WorkItem:
     if not isinstance(value, dict):
         raise IntegrationError(
             "provider_error", "Provider returned an invalid work-item payload."
         )
+    fields = value.get("fields") if isinstance(value.get("fields"), dict) else {}
+    parent_refs = tuple(
+        ref
+        for ref in (
+            value.get("parentId"),
+            value.get("parent_id"),
+            fields.get("System.Parent"),
+        )
+        if ref is not None
+    )
+    if strict:
+        return _activation_work_item(value, fields, parent_refs, mappings)
     kind_raw = (
         str(value.get("kind") or value.get("type") or "task").lower().replace(" ", "_")
     )
@@ -621,6 +726,84 @@ def _work_item(value: Any, mappings: dict[str, Any]) -> WorkItem:
         if value.get("parentId") or value.get("parent_id")
         else None,
         value,
+    )
+
+
+def _activation_work_item(
+    value: dict[str, Any],
+    fields: dict[str, Any],
+    parents: tuple[Any, ...],
+    mappings: dict[str, Any],
+) -> WorkItem:
+    parent_refs = (
+        (*parents, value.get("parent", {}).get("id"))
+        if isinstance(value.get("parent"), dict)
+        else parents
+    )
+    valid_parent_shape = all(
+        ref is None or isinstance(ref, (str, int)) and not isinstance(ref, bool)
+        for ref in parent_refs
+    ) and (
+        "parent" not in value
+        or value["parent"] is None
+        or isinstance(value["parent"], dict)
+        and bool(value["parent"].get("id"))
+    )
+    from .tracker_bindings import azure_parent_id
+
+    relations = value.get("relations")
+    if isinstance(relations, list):
+        parent_refs += tuple(
+            parent
+            for relation in relations
+            if (parent := azure_parent_id(relation)) is not None
+        )
+    parent_ids = {
+        str(ref) for ref in parent_refs if ref is not None and str(ref).strip()
+    }
+    raw_state = value.get("state") or value.get("status")
+    state = fields.get("System.State") or (
+        raw_state.get("name") if isinstance(raw_state, dict) else raw_state
+    )
+    kind = value.get("kind") or value.get("type") or fields.get("System.WorkItemType")
+    identity = value.get("id") or value.get("identifier")
+    if (
+        len(parent_ids) > 1
+        or not valid_parent_shape
+        or not identity
+        or not state
+        or not kind
+    ):
+        raise IntegrationError(
+            "activation_hierarchy",
+            "The tracker returned incomplete or ambiguous ticket data.",
+        )
+    kind_name = str(kind).lower().replace(" ", "_")
+    state_name = str(state).lower().replace(" ", "_")
+    try:
+        canonical_kind = WorkItemKind(
+            _reverse_mapping(kind_name, mappings.get("kinds", {}), kind_name)
+        )
+        canonical_state = LogicalState(
+            _reverse_mapping(state_name, mappings.get("states", {}), state_name)
+        )
+    except ValueError as error:
+        raise IntegrationError(
+            "activation_hierarchy",
+            "The tracker returned an unmapped ticket kind or state.",
+        ) from error
+    return WorkItem(
+        str(identity),
+        str(value.get("key") or value.get("identifier") or identity),
+        str(value.get("title") or fields.get("System.Title") or ""),
+        canonical_kind,
+        canonical_state,
+        url=value.get("url"),
+        description=str(
+            value.get("description") or fields.get("System.Description") or ""
+        ),
+        parent_id=next(iter(parent_ids), None),
+        provider_data=value,
     )
 
 

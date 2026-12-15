@@ -221,6 +221,19 @@ def read_tracker_item(adapter: TrackerAdapter, ref: str) -> WorkItem:
     return item
 
 
+def azure_parent_id(relation: object) -> int | None:
+    match relation:
+        case {"rel": "System.LinkTypes.Hierarchy-Reverse", "url": str(url)}:
+            return azure_item_id(urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1])
+        case {"rel": "System.LinkTypes.Hierarchy-Reverse"}:
+            raise IntegrationError(
+                "invalid_azure_source",
+                "An Azure parent relation has no work-item reference.",
+            )
+        case _:
+            return None
+
+
 def related_azure_id(relation: object) -> int | None:
     match relation:
         case {"rel": "System.LinkTypes.Hierarchy-Forward", "url": str(url)}:

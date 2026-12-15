@@ -504,7 +504,7 @@ def start(repo: Path, name: str, item: str = "") -> str:
     # retried through start when the reserved branch does not exist yet.
     save(repo, Ticket(name, work_item=selected))
     git(repo, "switch", "-c", name, base)
-    return f"Started {name} at {base}. Use the existing work session for this ticket."
+    return f"Registered {name} at {base}. Continue with /start-ticket {selected or Ticket(name).key} in the existing work session."
 
 
 def select_ticket(repo: Path, item: str) -> str:

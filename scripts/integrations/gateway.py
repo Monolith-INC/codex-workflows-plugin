@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .activation import IncompleteActivation, apply_activation, plan_activation
 from .adapters import scm_adapter, tracker_adapter
 from .config import load_config, set_tracking_mode
-from .contracts import IntegrationError
+from .contracts import IntegrationError, LogicalState
 
 TOOLS = [
     {
@@ -57,6 +58,19 @@ TOOLS = [
             "type": "object",
             "required": ["ref", "state"],
             "properties": {"ref": {"type": "string"}, "state": {"type": "string"}},
+        },
+    },
+    {
+        "name": "tracker_activate_work_item",
+        "description": "Preview or apply status activation up the direct parent chain. Does not grant Start approval.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {
+                "ref": {"type": "string"},
+                "reconcile": {"type": "boolean"},
+                "expectedPlan": {"type": "string"},
+            },
         },
     },
     {
@@ -204,6 +218,29 @@ def handle_call(
                 )
             case "tracker_list_children":
                 return [_serialize(item) for item in tracker.list_children(args["ref"])]
+            case "tracker_activate_work_item":
+                reconcile = args.get("reconcile", False)
+                if not isinstance(reconcile, bool):
+                    raise IntegrationError(
+                        "invalid_arguments", "Reconcile must be a boolean."
+                    )
+                plan = plan_activation(tracker, args["ref"], reconcile=reconcile)
+                if "expectedPlan" not in args:
+                    return plan.report("preview")
+                if args["expectedPlan"] != plan.plan_id:
+                    raise IntegrationError(
+                        "activation_plan_changed",
+                        "Preview the changed activation plan again.",
+                    )
+                return apply_activation(tracker, plan)
+            case "tracker_transition_work_item" if (
+                args["state"] == LogicalState.IN_PROGRESS
+            ):
+                plan = plan_activation(tracker, args["ref"], reconcile=False)
+                result = apply_activation(tracker, plan)
+                if result["status"] != "activated":
+                    raise IncompleteActivation(result)
+                return _serialize(tracker.get_activation_item(plan.items[0].id))
             case "tracker_transition_work_item":
                 return _serialize(
                     tracker.transition_work_item(args["ref"], args["state"])
