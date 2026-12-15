@@ -87,6 +87,22 @@ class CompletionGuardTests(TestCase):
             )
         self.assertFalse(result.allowed)
 
+    def test_recovery_error_keeps_the_actionable_reason(self):
+        config = SimpleNamespace(tracking_enabled=True, tracker={})
+        with (
+            patch("scripts.hook_runtime.load_config", return_value=config),
+            patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch(
+                "scripts.hook_runtime._selected_ticket",
+                side_effect=OSError("retry with the current record"),
+            ),
+        ):
+            result = evaluate_event(
+                self.event, {"arguments": {"ref": "STORY-1", "state": "done"}}
+            )
+        self.assertFalse(result.allowed)
+        self.assertIn("retry with the current record", result.reason)
+
     def test_parent_cannot_close_while_story_is_selected(self):
         self.artifacts["FEATURE-1"] = self.artifacts["STORY-1"]
         self.assertFalse(self.decision("FEATURE-1").allowed)

@@ -12,8 +12,15 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-MAIN = "main"
-ORIGIN_MAIN = "refs/remotes/origin/main"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ticket_flow import source_branch  # noqa: E402
+
+
+def origin_branch(repo: Path) -> str:
+    return f"refs/remotes/origin/{source_branch(repo)}"
+
+
 STATE = "workflow.ticketFlow"
 COMBINED_STATE = "workflow.combinedDeliveries"
 KEY = r"(?:[A-Z][A-Z0-9]*-)?[0-9]+"
@@ -136,30 +143,32 @@ def on_branch(repo: Path, name: str) -> None:
 
 def synchronized(repo: Path) -> str:
     head = git(repo, "rev-parse", "HEAD")
-    if head != git(repo, "rev-parse", ORIGIN_MAIN):
+    if head != git(repo, "rev-parse", origin_branch(repo)):
         raise Refusal(
-            "Local main and origin/main differ. Reconcile unpushed or divergent commits before continuing."
+            "Local source branch and its origin differ. Reconcile unpushed or divergent commits before continuing."
         )
     return head
 
 
 def refresh(repo: Path) -> str:
-    on_branch(repo, MAIN)
+    on_branch(repo, source_branch(repo))
     clean(repo)
-    git(repo, "pull", "--ff-only", "origin", MAIN)
+    git(repo, "pull", "--ff-only", "origin", source_branch(repo))
     return synchronized(repo)
 
 
-def pr_record(raw: object) -> tuple[str, str, str] | None:
+def pr_record(repo: Path, raw: object) -> tuple[str, str, str] | None:
     match raw:
         case {
             "state": "MERGED",
-            "baseRefName": "main",
+            "baseRefName": str(base),
             "isCrossRepository": False,
             "headRefName": str(name),
             "headRefOid": str(head),
             "mergeCommit": {"oid": str(merge)},
-        } if SHA.fullmatch(head) and SHA.fullmatch(merge):
+        } if (
+            base == source_branch(repo) and SHA.fullmatch(head) and SHA.fullmatch(merge)
+        ):
             return name, head, merge
         case _:
             return None
@@ -178,7 +187,7 @@ def ancestor(repo: Path, old: str, new: str) -> bool:
 
 
 def landed(repo: Path, name: str, tip: str, base: str, raw: object) -> bool:
-    match pr_record(raw):
+    match pr_record(repo, raw):
         case (head, sha, merge) if (head, sha) == (name, tip):
             return ancestor(repo, merge, base)
         case _:
@@ -229,11 +238,12 @@ def combined_delivery(
         return False
     return (
         source.get("state") == "CLOSED"
-        and source.get("baseRefName") == MAIN
+        and source.get("baseRefName") == source_branch(repo)
         and source.get("isCrossRepository") is False
         and source.get("headRefName") == name
         and source.get("headRefOid") == tip
-        and pr_record(delivery) == (delivery.get("headRefName"), delivery_head, merge)
+        and pr_record(repo, delivery)
+        == (delivery.get("headRefName"), delivery_head, merge)
         and ancestor(repo, tip, delivery_head)
         and ancestor(repo, merge, base)
     )
@@ -260,7 +270,7 @@ def record_combined(
         )
     tip = git(repo, "rev-parse", f"refs/heads/{name}")
     delivery = github(repo, "view", delivery_pr, "--json", PR_FIELDS)
-    match pr_record(delivery):
+    match pr_record(repo, delivery):
         case (_, head, merge) if head == delivery_head and tip == source_tip:
             record = {
                 "source_pr": source_pr,
@@ -270,10 +280,10 @@ def record_combined(
                 "merge": merge,
             }
             if not combined_delivery(
-                repo, name, tip, git(repo, "rev-parse", ORIGIN_MAIN), record
+                repo, name, tip, git(repo, "rev-parse", origin_branch(repo)), record
             ):
                 raise Refusal(
-                    "The reviewed PRs do not establish this combined delivery on origin/main."
+                    "The reviewed PRs do not establish this combined delivery on the remote source branch."
                 )
             records = combined_records(repo)
             git(
@@ -538,7 +548,7 @@ def guard(repo: Path, name: str) -> str:
             )
         case Ticket(other, merge) if merge:
             raise Refusal(
-                f"Delivery for {other} is verified. Finish its tracker and session closeout from main."
+                f"Delivery for {other} is verified. Finish its tracker and session closeout from the source branch."
             )
         case None if (
             run(
@@ -547,7 +557,7 @@ def guard(repo: Path, name: str) -> str:
                 "show-ref",
                 "--verify",
                 "--quiet",
-                ORIGIN_MAIN,
+                origin_branch(repo),
                 accepted=(0, 1),
             ).returncode
             == 0
@@ -578,9 +588,9 @@ def guard_merge(repo: Path, number: str) -> str:
             match pr:
                 case {
                     "headRefName": head,
-                    "baseRefName": "main",
+                    "baseRefName": str(base),
                     "isCrossRepository": False,
-                } if head == name:
+                } if head == name and base == source_branch(repo):
                     return ""
                 case _:
                     raise Refusal(
@@ -589,11 +599,11 @@ def guard_merge(repo: Path, number: str) -> str:
 
 
 def main_checkout(repo: Path) -> Path:
-    match checkout_for(repo, MAIN):
+    match checkout_for(repo, source_branch(repo)):
         case Path() as path:
             return path
         case None:
-            git(repo, "switch", MAIN)
+            git(repo, "switch", source_branch(repo))
             return repo
 
 
@@ -601,11 +611,11 @@ def closeout(repo: Path, number: str) -> str:
     ticket = active(repo)
     clean(repo)
     here = branch(repo)
-    if here not in (MAIN, ticket.branch):
-        raise Refusal(f"Run closeout from {ticket.branch} or main.")
+    if here not in (source_branch(repo), ticket.branch):
+        raise Refusal(f"Run closeout from {ticket.branch} or the source branch.")
     tip = git(repo, "rev-parse", f"refs/heads/{ticket.branch}")
     pr = github(repo, "view", number, "--json", PR_FIELDS)
-    match pr_record(pr):
+    match pr_record(repo, pr):
         case (name, head, merge) if (name, head) == (ticket.branch, tip):
             default_checkout = main_checkout(repo)
             main = refresh(default_checkout)
@@ -620,7 +630,7 @@ def closeout(repo: Path, number: str) -> str:
             )
         case _:
             raise Refusal(
-                f"PR #{number} must be merged into main from this repository at the current tip of {ticket.branch}."
+                f"PR #{number} must be merged into the source branch from this repository at the current tip of {ticket.branch}."
             )
 
 
@@ -656,7 +666,7 @@ def close_session(repo: Path, ticket: Ticket) -> None:
     try:
         close_bound_session(repo, ticket)
     finally:
-        git(repo, "switch", MAIN)
+        git(repo, "switch", source_branch(repo))
 
 
 def finish(repo: Path, done: str) -> str:
@@ -665,9 +675,9 @@ def finish(repo: Path, done: str) -> str:
         raise Refusal(
             f"Verify delivery with closeout, then mark {ticket.key} Done before finishing."
         )
-    default_checkout = checkout_for(repo, MAIN)
+    default_checkout = checkout_for(repo, source_branch(repo))
     if default_checkout is None:
-        raise Refusal("Open main before finishing the ticket.")
+        raise Refusal("Open the source branch before finishing the ticket.")
     main = refresh(default_checkout)
     if git(repo, "rev-parse", f"refs/heads/{ticket.branch}") != ticket.tip:
         raise Refusal(
@@ -675,12 +685,12 @@ def finish(repo: Path, done: str) -> str:
         )
     if not ancestor(repo, ticket.merge, main):
         raise Refusal(
-            "The verified delivery is no longer on main. Investigate before clearing the active ticket."
+            "The verified delivery is no longer on the source branch. Investigate before clearing the active ticket."
         )
     # Harness sessions are branch-bound, so close the existing session from its
     # ticket branch after the agent has marked the ticket Done.
     close_session(default_checkout, ticket)
-    on_branch(default_checkout, MAIN)
+    on_branch(default_checkout, source_branch(repo))
     synchronized(default_checkout)
     save(repo, None)
     return f"{ticket.key} closed. Main is current in {default_checkout}. The next ticket can start there."

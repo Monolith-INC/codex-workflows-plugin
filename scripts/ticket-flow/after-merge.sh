@@ -8,5 +8,5 @@ merge_re="${start}gh[[:space:]]+pr[[:space:]]+merge([[:space:];&|)]|\$)([^;&|]*)
 [[ $command =~ $merge_re ]] || exit 0
 [[ ${BASH_REMATCH[3]} == *"--auto"* ]] && exit 0   # A queued merge leaves the ticket active.
 flow="$(cd "$(dirname "$0")" && pwd)/ticket-flow.py"
-echo "Run python3 \"$flow\" closeout <PR> to verify the merge and refresh main. Then move the ticket to Done and run python3 \"$flow\" finish --done <TICKET>." >&2
+echo "Run python3 \"$flow\" closeout <PR> to verify the merge and refresh the source branch. Then move the ticket to Done and run python3 \"$flow\" finish --done <TICKET>." >&2
 exit 2

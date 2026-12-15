@@ -133,7 +133,7 @@ check allowed "edit allowed after inventory amendment" "$(edit "$repo/outside.tx
 # Rule 8: instructions after a merge, rather than treating the command as proof.
 after=$(dirname "$hook")/after-merge.sh
 out=$(cmd "gh pr merge --squash" | CLAUDE_PROJECT_DIR=$repo bash "$after" 2>&1); rc=$?
-if [ $rc -eq 2 ] && [[ $out == *"verify the merge and refresh main"* && $out == *"Then move the ticket to Done"* ]]; then echo "PASS reminder after merge"; else echo "FAIL reminder after merge ($rc: $out)"; fail=1; fi
+if [ $rc -eq 2 ] && [[ $out == *"verify the merge and refresh the source branch"* && $out == *"Then move the ticket to Done"* ]]; then echo "PASS reminder after merge"; else echo "FAIL reminder after merge ($rc: $out)"; fail=1; fi
 out=$(cmd "git status" | CLAUDE_PROJECT_DIR=$repo bash "$after" 2>&1); rc=$?
 if [ $rc -eq 0 ] && [ -z "$out" ]; then echo "PASS no reminder for other commands"; else echo "FAIL no reminder for other commands"; fail=1; fi
 out=$(cmd "gh pr merge 5 --auto --squash" | CLAUDE_PROJECT_DIR=$repo bash "$after" 2>&1); rc=$?

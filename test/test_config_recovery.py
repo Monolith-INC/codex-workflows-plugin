@@ -44,6 +44,19 @@ class ConfigurationRecoveryTests(TestCase):
         load_config(self.root)
         self.assertEqual(json.loads(self.path.read_text()), self.valid)
 
+    def test_invalid_source_branch_recovers_the_last_valid_configuration(self):
+        load_config(self.root)
+        invalid = {
+            **self.valid,
+            "tracker": {
+                **self.valid["tracker"],
+                "ticketFlow": {"enabled": True, "baseBranch": "../invalid"},
+            },
+        }
+        self.path.write_text(json.dumps(invalid))
+        load_config(self.root)
+        self.assertEqual(json.loads(self.path.read_text()), self.valid)
+
     def test_restores_missing_configuration(self):
         load_config(self.root)
         self.path.unlink()

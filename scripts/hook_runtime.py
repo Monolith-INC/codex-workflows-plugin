@@ -246,6 +246,7 @@ def _evaluate_ticket_flow(
                 **os.environ,
                 "CODEX_PROJECT_ROOT": event.workspace_root,
                 "WORKFLOW_PLAN_PATHS": os.pathsep.join(plan_paths),
+                "WORKFLOW_BASE_BRANCH": str(options.get("baseBranch", "main")),
             },
         )
         return (
@@ -419,6 +420,8 @@ def _evaluate_completion(event: CanonicalToolEvent, ref: object) -> PolicyDecisi
         return PolicyDecision.deny(
             f"Workflow integration unavailable ({exc.code}): {exc}"
         )
+    except (OSError, subprocess.SubprocessError) as error:
+        return PolicyDecision.deny(f"Could not recover the ticket binding: {error}")
 
 
 def _selected_ticket(event: CanonicalToolEvent) -> str | None:
@@ -427,7 +430,7 @@ def _selected_ticket(event: CanonicalToolEvent) -> str | None:
         return (
             selected_binding(json.loads(raw), event.branch) if raw is not None else None
         )
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except ValueError:
         return ""
 
 

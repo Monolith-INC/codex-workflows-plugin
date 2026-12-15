@@ -8,7 +8,24 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from integrations.contracts import WorkItem
+from integrations.config import load_config
+from integrations.contracts import IntegrationError, WorkItem
+
+
+def source_branch(repo: Path) -> str:
+    """Return the configured source branch, with a default for unconfigured projects."""
+    try:
+        config = load_config(repo)
+    except IntegrationError as error:
+        if error.code == "not_configured":
+            return "main"
+        raise OSError(
+            f"Could not recover the source-branch configuration: {error}"
+        ) from error
+    options = config.tracker.get("ticketFlow", {})
+    return (
+        str(options.get("baseBranch", "main")) if isinstance(options, dict) else "main"
+    )
 
 
 def belongs_to_branch(item: WorkItem, branch_item: WorkItem) -> bool:
@@ -105,7 +122,10 @@ def read_or_restore_binding(repo: Path) -> str | None:
         timeout=5,
         check=False,
     )
-    if branch.returncode or branch.stdout.strip() not in {"main", saved["branch"]}:
+    if branch.returncode or branch.stdout.strip() not in {
+        source_branch(repo),
+        saved["branch"],
+    }:
         return raw
     _preserve_or_restore(repo, raw, "--add", "workflow.ticketFlowInvalid", raw)
     _preserve_or_restore(repo, raw, "workflow.ticketFlow", backup.stdout.strip())

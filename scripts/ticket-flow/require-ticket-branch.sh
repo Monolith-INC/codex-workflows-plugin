@@ -78,7 +78,7 @@ case $tool in
         destination=${BASH_REMATCH[0]}
         if { [[ $branch_args =~ $branch_create ]] && [[ ${BASH_REMATCH[3]} =~ $new_flag ]]; } \
           || [[ $branch_args =~ [[:space:]]branch[[:space:]]+(-[fF][[:space:]]+)?[\"\']?[a-z][a-z0-9-]*/ ]]; then
-          block "start $destination from main with: python3 \"$flow\" start $destination"
+          block "start $destination from the source branch with: python3 \"$flow\" start $destination"
         fi
       fi
     done < <(tr ';&|' '\n' <<<"$command")
@@ -126,12 +126,12 @@ fi
 
 # Rule 2: where the branch was created locally, that point must be on main.
 # Branches already on origin, renamed, or with an expired reflog are not judged.
-main=$(git -C "$repo" rev-parse -q --verify origin/main || git -C "$repo" rev-parse -q --verify main)
+main=$(git -C "$repo" rev-parse -q --verify "origin/${WORKFLOW_BASE_BRANCH:-main}" || git -C "$repo" rev-parse -q --verify "${WORKFLOW_BASE_BRANCH:-main}")
 created=$(git -C "$repo" reflog show --format='%H %gs' "refs/heads/$branch" | tail -n 1)
 if [[ $created == *" branch: Created from "* ]] && [ -n "$main" ] \
    && ! git -C "$repo" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null \
    && ! git -C "$repo" merge-base --is-ancestor "${created%% *}" "$main"; then
-  block "branch '$branch' was not cut from main. Create the ticket branch from main and move the work there."
+  block "branch '$branch' was not cut from the source branch. Create the ticket branch from the source branch and move the work there."
 fi
 
 if [ -n "${publishes:-}" ]; then

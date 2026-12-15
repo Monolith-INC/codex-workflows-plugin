@@ -157,6 +157,36 @@ else:
             self.git(self.repo, "config", "--get", "workflow.ticketFlow"), "{invalid"
         )
 
+    def test_delivery_uses_the_configured_source_branch(self):
+        self.git(self.writer, "switch", "-q", "-c", "develop")
+        self.git(self.writer, "push", "-q", str(self.remote), "develop")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.git(self.repo, "switch", "-q", "-c", "develop", "origin/develop")
+        directory = self.repo / ".codex-workflows"
+        directory.mkdir()
+        (directory / "integrations.json").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "branchTemplate": "{category}/{key}-{slug}",
+                    "tracker": {
+                        "adapter": "local_tracker",
+                        "ticketFlow": {"baseBranch": "develop"},
+                    },
+                    "scm": {"adapter": "github"},
+                }
+            )
+        )
+        (self.repo / ".git" / "info" / "exclude").write_text("/.codex-workflows/\n")
+        self.flow("start", A)
+        tip = self.commit(self.repo, "ticket work")
+        merge = self.commit(self.writer, "delivered work")
+        self.git(self.writer, "push", "-q", str(self.remote), "develop")
+        self.record_pr("MERGED", tip, merge, base="develop")
+        self.flow("closeout", "7")
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "develop")
+        self.assertIn("WORK-1 closed", self.flow("finish", "--done", "WORK-1"))
+
     def test_supports_other_ticket_categories_and_numeric_keys(self):
         name = "user-story/0019-example"
         self.flow("start", name)

@@ -331,8 +331,9 @@ runner before publishing.
 The optional ticket-flow safeguard keeps one branch bound to its selected work
 item through review and delivery. Enable it by setting `tracker.ticketFlow.enabled`
 to `true` in `.codex-workflows/integrations.json`. The current implementation
-uses POSIX file locks, Git, the GitHub CLI, and `jq`; it expects `main` as the protected branch and
-`<category>/<ticket-key>-<slug>` as the ticket branch convention. The host hook supports
+uses POSIX file locks, Git, the GitHub CLI, and `jq`. Set
+`tracker.ticketFlow.baseBranch` to the source branch; it defaults to `main`.
+Ticket branches use `<category>/<ticket-key>-<slug>`. The host hook supports
 Codex and Claude Code.
 
 Use `.codex-workflows/scripts/ticket-flow/ticket-flow.py` from the project

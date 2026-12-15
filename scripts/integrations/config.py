@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -78,6 +79,15 @@ def _validated_config(text: str) -> dict[str, Any]:
             options.get("enabled", False), bool
         ):
             raise ValueError("tracker.ticketFlow must contain a boolean enabled value")
+        base = options.get("baseBranch", "main")
+        if (
+            not isinstance(base, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", base)
+            or ".." in base
+            or "//" in base
+            or base.endswith(("/", ".", ".lock"))
+        ):
+            raise ValueError("ticket-flow baseBranch must be a valid branch name")
         paths = options.get("planPaths", [])
         if not isinstance(paths, list) or any(
             not isinstance(path, str)
