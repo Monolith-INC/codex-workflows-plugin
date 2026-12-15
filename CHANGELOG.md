@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.30
+
+### Ticket activation
+
+- Activate the selected ticket and its eligible ancestors through one tracker operation.
+- Preview activation before applying it and reconcile missing transitions after an interrupted write.
+- Hand off from branch registration to `/start-ticket`. Status-only activation keeps implementation approval separate.
+
 ## 0.5.29
 
 ### Ticket delivery and recovery
