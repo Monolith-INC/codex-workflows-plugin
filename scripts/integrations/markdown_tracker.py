@@ -26,7 +26,16 @@ TASK = re.compile(r"(?m)^([ \t]*)(?:[-+*]|[0-9]{1,9}[.)])[ \t]+([^\n]*)$")
 
 
 def complete(document: str) -> bool:
-    visible = NON_CONTENT.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), document)
+    try:
+        bounds = _linked_bounds(document)
+    except IntegrationError:
+        return False
+    clean = (
+        document
+        if bounds is None
+        else document[: bounds[0]] + "\n" + document[bounds[1] :]
+    )
+    visible = NON_CONTENT.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), clean)
     headings = tuple(SECTION.finditer(visible))
     sections = tuple(
         visible[
@@ -149,6 +158,28 @@ def preserve_body(existing: str, shaped: str, *, source: bool = False) -> str:
     """Retain local content while incorporating Toolkit's quoted source block."""
     header, shaped_body = split_frontmatter(shaped)
     _, body = split_frontmatter(existing)
+    previous_title = read_record(existing).get("title")
+    new_title = read_record(shaped).get("title")
+    if previous_title != new_title:
+        old_heading = f"# {previous_title}"
+        existing_heading = re.match(r"\A[\r\n]*(#[^\r\n]*)(?=\r?\n|\Z)", body)
+        if (
+            not isinstance(previous_title, str)
+            or existing_heading is None
+            or existing_heading.group(1) not in (old_heading, f"# {new_title}")
+            or not isinstance(new_title, str)
+            or "\n" in new_title
+            or "\r" in new_title
+        ):
+            raise IntegrationError(
+                "title_merge_conflict",
+                "Cannot safely identify the managed title heading.",
+            )
+        body = (
+            body[: existing_heading.start(1)]
+            + f"# {new_title}"
+            + body[existing_heading.end(1) :]
+        )
     if source:
         marker = re.compile(
             r"^<!-- abt:preserved-source:start -->\r?$.*?^<!-- abt:preserved-source:end -->\r?$",
@@ -218,3 +249,86 @@ def shape(toolkit: Path, record: dict[str, Any], existing: str | None = None) ->
         )
     _call(toolkit, {**request, "operation": "validate", "document": document})
     return document
+
+
+LINKED_START = "<!-- upf:linked-description:start -->"
+LINKED_END = "<!-- upf:linked-description:end -->"
+
+
+def _linked_bounds(document: str) -> tuple[int, int] | None:
+    """Find one standalone body block, excluding frontmatter and quoted examples."""
+    body_offset = 0
+    if document.startswith("---\n") or document.startswith("---\r\n"):
+        _, body = split_frontmatter(document)
+        body_offset = len(document) - len(body)
+    else:
+        body = document
+    marker = re.compile(r"(?m)^<!-- upf:linked-description:(start|end) -->[ \t]*\r?$")
+
+    # Marker comments themselves must remain visible; exclude only enclosing examples.
+    def visible_matches(text):
+        hidden = NON_CONTENT.sub(
+            lambda m: m[0] if marker.fullmatch(m[0]) else re.sub(r"[^\n]", " ", m[0]),
+            text,
+        )
+        return tuple(marker.finditer(hidden))
+
+    matches = visible_matches(body)
+    starts = tuple(m for m in matches if m.group(1) == "start")
+    if not starts:
+        if matches:
+            raise IntegrationError(
+                "ambiguous_linked_description", "Repair linked-description boundaries."
+            )
+        return None
+    start = starts[0].start()
+    # The content may contain an unclosed fence or comment. Locate its explicit end
+    # before parsing the surrounding document so it cannot hide that boundary.
+    ends = tuple(
+        m for m in marker.finditer(body, starts[0].end()) if m.group(1) == "end"
+    )
+    if len(starts) != 1 or not ends:
+        raise IntegrationError(
+            "ambiguous_linked_description",
+            "Repair duplicate or missing linked-description markers.",
+        )
+    end = ends[0].end()
+    if tuple(
+        marker.finditer(body, starts[0].end(), ends[0].start())
+    ) or visible_matches(body[end:]):
+        raise IntegrationError(
+            "ambiguous_linked_description",
+            "Repair duplicate linked-description markers.",
+        )
+    return body_offset + start, body_offset + end
+
+
+def linked_description(document: str) -> str | None:
+    bounds = _linked_bounds(document)
+    if bounds is None:
+        return None
+    block = document[bounds[0] : bounds[1]]
+    value = block[len(LINKED_START) : -len(LINKED_END)]
+    if not value.startswith("\n") or not value.endswith("\n"):
+        raise IntegrationError(
+            "ambiguous_linked_description", "Repair linked-description boundaries."
+        )
+    return value[1:-1]
+
+
+def with_linked_description(document: str, description: str) -> str:
+    if LINKED_START in description or LINKED_END in description:
+        raise IntegrationError(
+            "ambiguous_linked_description", "Description contains reserved markers."
+        )
+    bounds = _linked_bounds(document)
+    block = LINKED_START + "\n" + description + "\n" + LINKED_END
+    if bounds is None:
+        return (
+            document
+            + ("\n" if document.endswith("\n") else "\n\n")
+            + "## Linked description\n\n"
+            + block
+            + "\n"
+        )
+    return document[: bounds[0]] + block + document[bounds[1] :]

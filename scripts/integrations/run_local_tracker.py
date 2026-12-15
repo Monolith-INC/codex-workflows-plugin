@@ -121,6 +121,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--import-manifest", type=Path)
     parser.add_argument("--import-apply-digest")
     parser.add_argument("--import-merge", action="append", default=[])
+    parser.add_argument("--format-manifest", type=Path)
+    parser.add_argument("--format-apply-digest")
+    parser.add_argument("--sync-children-ref")
+    parser.add_argument("--sync-ref")
+    parser.add_argument("--sync-scope")
+    parser.add_argument("--sync-confirm-baseline", action="store_true")
+    parser.add_argument(
+        "--sync-resolve", action="append", default=[], metavar="FIELD=local|source"
+    )
     args = parser.parse_args(argv)
     if (
         sum(
@@ -129,11 +138,26 @@ def main(argv: list[str] | None = None) -> int:
                 args.reconcile_board,
                 args.reassign_collision,
                 args.import_manifest,
+                args.sync_ref,
+                args.sync_children_ref,
+                args.format_manifest,
             )
         )
         > 1
     ):
         parser.error("Choose only one board or import operation.")
+    if args.format_apply_digest and not args.format_manifest:
+        parser.error("--format-apply-digest requires --format-manifest.")
+    if (args.sync_confirm_baseline or args.sync_resolve) and not args.sync_ref:
+        parser.error("Sync resolution options require --sync-ref.")
+    if args.sync_scope and not (args.sync_ref or args.sync_children_ref):
+        parser.error("Sync options require --sync-ref.")
+    if (args.sync_ref or args.sync_children_ref) and (
+        not args.sync_scope or args.storage_format != "markdown"
+    ):
+        parser.error("Sync requires --sync-scope and Markdown storage.")
+    if args.format_manifest and args.storage_format != "markdown":
+        parser.error("Formatting requires Markdown storage.")
     if (args.import_apply_digest or args.import_merge) and not args.import_manifest:
         parser.error("Import options require --import-manifest.")
     if (
@@ -158,6 +182,83 @@ def main(argv: list[str] | None = None) -> int:
             "toolkitExecutable": str(args.toolkit_executable or ""),
         }
     )
+    if args.format_manifest:
+        from scripts.integrations.sync_batch import apply_formatting, preview_formatting
+
+        changes = json.loads(args.format_manifest.read_text(encoding="utf-8"))
+        result = (
+            apply_formatting(store, changes, args.format_apply_digest)
+            if args.format_apply_digest
+            else preview_formatting(store, changes)
+        )
+        print(json.dumps(result, default=_json_default))
+        return 0
+    if args.sync_children_ref:
+        from scripts.integrations.sync_children import adopt_children
+        from scripts.integrations.sync_connector import SyncConnector
+
+        path, record = store.markdown_transaction(
+            lambda board: board._find_record(args.sync_children_ref)
+        )
+        connector = SyncConnector.load(args.project_root.resolve(), args.sync_scope)
+        identity = record.get("import_identity")
+        if (
+            not isinstance(identity, list)
+            or len(identity) != 3
+            or identity[:2] != [connector.provider, connector.scope]
+        ):
+            raise IntegrationError(
+                "invalid_source_identity",
+                "Parent source does not match the selected connector.",
+            )
+        try:
+            parent = connector.read(str(identity[2])).item
+        except (IntegrationError, OSError, TimeoutError) as error:
+            result = {
+                "unresolved": [
+                    {
+                        "selection": str(identity[2]),
+                        "message": f"Child discovery pending: {error}",
+                    }
+                ],
+                "retry": {
+                    "parent_ref": str(identity[2]),
+                    "local_parent": str(record["key"]),
+                    "provider": connector.provider,
+                    "scope": connector.scope,
+                },
+            }
+        else:
+            result = adopt_children(store, connector, parent, str(record["key"]))
+        print(json.dumps(result, default=_json_default))
+        return 0
+    if args.sync_ref:
+        from scripts.integrations.board_sync import synchronize
+        from scripts.integrations.sync_connector import SyncConnector
+
+        resolutions = {}
+        for option in args.sync_resolve:
+            field, separator, choice = option.partition("=")
+            if (
+                not separator
+                or field in resolutions
+                or field not in ("title", "description", "state")
+                or choice not in ("local", "source")
+            ):
+                parser.error(
+                    "Each sync resolution must be a unique FIELD=local|source."
+                )
+            resolutions[field] = choice
+        connector = SyncConnector.load(args.project_root.resolve(), args.sync_scope)
+        result = synchronize(
+            store,
+            args.sync_ref,
+            connector,
+            resolutions,
+            confirm_baseline=args.sync_confirm_baseline,
+        )
+        print(json.dumps(result, default=_json_default))
+        return 0
     if args.reconcile_board or args.reassign_collision:
         result = (
             store.reconcile_markdown()

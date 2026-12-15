@@ -309,6 +309,105 @@ if __name__ == "__main__":
 
 @unittest.skipUnless(Path(TOOLKIT).is_file(), "Set released toolkit launcher")
 class BoardReconciliationTests(unittest.TestCase):
+    def test_title_reconciliation_updates_only_managed_heading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": directory,
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": TOOLKIT,
+                }
+            )
+            item = store.create_work_item("user_story", "Old title", "")
+            path = store.root / "backlog" / f"{item.key}.md"
+            before = path.read_text().replace(
+                'title: "Old title"', 'title: "New title"'
+            )
+            before += "\n## Authored\n\n  Keep this spacing.  \n"
+            path.write_text(before)
+            self.assertEqual(store.reconcile_markdown(), [item.key])
+            after = path.read_text()
+            self.assertEqual(
+                after.split("---\n", 2)[2],
+                before.split("---\n", 2)[2].replace(
+                    "# Old title\n", "# New title\n", 1
+                ),
+            )
+            self.assertEqual(store.get_work_item(item.key).title, "New title")
+
+    def test_title_reconciliation_accepts_already_updated_heading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": directory,
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": TOOLKIT,
+                }
+            )
+            item = store.create_work_item("user_story", "Old title", "")
+            path = store.root / "backlog" / f"{item.key}.md"
+            before = (
+                path.read_text()
+                .replace('title: "Old title"', 'title: "New title"')
+                .replace("# Old title\n", "# New title\n", 1)
+                + "\n## Authored\n\n  Preserve spacing.  \n"
+            )
+            path.write_text(before)
+            self.assertEqual(store.reconcile_markdown(), [item.key])
+            self.assertEqual(
+                path.read_text().split("---\n", 2)[2], before.split("---\n", 2)[2]
+            )
+            self.assertEqual(store.get_work_item(item.key).title, "New title")
+
+    def test_remote_title_change_preserves_quoted_source_and_authored_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": directory,
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": TOOLKIT,
+                }
+            )
+            item = store.create_work_item("user_story", "Old title", "")
+            record = {
+                **item.provider_data,
+                "source": {"provenance": "file:fixture:42", "text": "Quoted source"},
+                "import_identity": ["file", "fixture", "42"],
+            }
+            before = (
+                store.prepare_markdown(record, source=record["source"])
+                + "\n## Authored\n\nKeep me.\n"
+            )
+            after = shape(Path(TOOLKIT), {**record, "title": "Remote title"}, before)
+            self.assertEqual(
+                after.split("---\n", 2)[2],
+                before.split("---\n", 2)[2].replace(
+                    "# Old title\n", "# Remote title\n", 1
+                ),
+            )
+
+    def test_title_reconciliation_rejects_changed_heading_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": directory,
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": TOOLKIT,
+                }
+            )
+            item = store.create_work_item("user_story", "Old title", "")
+            path = store.root / "backlog" / f"{item.key}.md"
+            before = (
+                path.read_text()
+                .replace('title: "Old title"', 'title: "New title"')
+                .replace("# Old title\n", "# Authored heading\n", 1)
+            )
+            path.write_text(before)
+            with self.assertRaises(IntegrationError) as failure:
+                store.reconcile_markdown()
+            self.assertEqual(failure.exception.code, "title_merge_conflict")
+            self.assertEqual(path.read_text(), before)
+
     def test_custom_lanes_preserve_notes_and_repair_manual_move(self):
         with tempfile.TemporaryDirectory() as directory:
             lanes = dict(
