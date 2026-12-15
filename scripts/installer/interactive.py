@@ -445,9 +445,9 @@ def run_bootstrap(
             tracker = dict(payload.get("tracker") or {})
             tracker["mappings"] = answers.confirmed_mappings
             payload["tracker"] = tracker
-            config_path.write_text(
-                json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
+            from scripts.integrations.config import write_config
+
+            write_config(answers.dest, payload)
     return code
 
 

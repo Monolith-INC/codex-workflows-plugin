@@ -326,6 +326,30 @@ runner before publishing.
    publishes resolution evidence, links the PR, and requests the logical `done`
    transition.
 
+### Ticket-flow safeguard
+
+The optional ticket-flow safeguard keeps one branch bound to its selected work
+item through review and delivery. Enable it by setting `tracker.ticketFlow.enabled`
+to `true` in `.codex-workflows/integrations.json`. The current implementation
+uses POSIX file locks, Git, the GitHub CLI, and `jq`; it expects `main` as the protected branch and
+`<category>/<ticket-key>-<slug>` as the ticket branch convention. The host hook supports
+Codex and Claude Code.
+
+Use `.codex-workflows/scripts/ticket-flow/ticket-flow.py` from the project
+checkout. Run `start <branch> --ticket <ticket>` when a branch named for a
+feature delivers a child story. The tracker verifies the relationship. For an
+already registered branch, use `select <ticket>` before recording delivery.
+`closeout <PR>` verifies the current branch tip and merged revision. After the
+selected ticket is Done, `finish --done <ticket>` closes its branch record and
+session. A parent feature stays active when its child is delivered.
+
+The plugin keeps a restricted-permission copy of the last valid integration
+configuration. If the active configuration is missing or invalid, the plugin
+restores that copy and preserves any invalid file for diagnosis. When no valid
+copy is available, it explains how to restore configuration or rerun bootstrap.
+Additional approved documentation directories can be set in
+`tracker.ticketFlow.planPaths` as project-relative paths.
+
 ### Feature stack
 
 For larger work, model the parent and children in the tracker:

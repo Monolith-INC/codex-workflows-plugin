@@ -32,6 +32,7 @@ from integrations.contracts import IntegrationError
 from policy import CanonicalToolEvent, PolicyDecision
 from policy.git_branch_guard import evaluate_git_branch_guard
 from policy.git_stack_merge_guard import evaluate_git_stack_merge_guard
+from ticket_flow import belongs_to_branch
 
 LOG_FILE = "/tmp/codex_hook_debug.log"
 _WRITE_TOOLS = frozenset(
@@ -138,6 +139,9 @@ def evaluate_event(
     event: CanonicalToolEvent, payload: dict[str, Any] | None = None
 ) -> PolicyDecision:
     command = event.command or ""
+    flow_decision = _evaluate_ticket_flow(event, payload or {})
+    if flow_decision.is_denied():
+        return flow_decision
     if event.tool_name in {"run_command", "run_shell_command", "Shell", "Bash"}:
         branch_decision = evaluate_git_branch_guard(command, event.workspace_root)
         if branch_decision.is_denied():
@@ -156,12 +160,104 @@ def evaluate_event(
     if normalized == "tracker_transition_work_item":
         arguments = _arguments(payload or {})
         if arguments.get("state") == "done":
-            return _evaluate_completion(event)
+            return _evaluate_completion(event, arguments.get("ref"))
         return PolicyDecision.allow()
 
     if event.tool_name in _WRITE_TOOLS:
         return _evaluate_work_context(event)
     return PolicyDecision.allow()
+
+
+def _evaluate_ticket_flow(
+    event: CanonicalToolEvent, payload: dict[str, Any]
+) -> PolicyDecision:
+    try:
+        config = load_config(Path(event.workspace_root))
+    except IntegrationError as error:
+        return (
+            PolicyDecision.allow()
+            if error.code == "not_configured"
+            else PolicyDecision.deny(
+                f"Ticket-flow configuration is unavailable: {error}"
+            )
+        )
+    options = config.tracker.get("ticketFlow")
+    if not isinstance(options, dict) or options.get("enabled") is not True:
+        return PolicyDecision.allow()
+    plan_paths = options.get("planPaths", [])
+    if not isinstance(plan_paths, list) or any(
+        not isinstance(path, str)
+        or not path
+        or os.path.isabs(path)
+        or ".." in Path(path).parts
+        or os.pathsep in path
+        for path in plan_paths
+    ):
+        return PolicyDecision.deny(
+            "Ticket-flow plan paths must be relative directories."
+        )
+    if event.client not in {"codex", "claude"}:
+        return PolicyDecision.deny(
+            "Ticket-flow enforcement is not available for this host."
+        )
+    arguments = _arguments(payload)
+    match event.tool_name:
+        case "run_command" | "run_shell_command" | "Shell" | "Bash":
+            name = "Bash"
+            arguments = {
+                **arguments,
+                "command": event.command or arguments.get("command", ""),
+            }
+        case "apply_patch":
+            name = "apply_patch"
+        case name if name in _WRITE_TOOLS:
+            name = "Write"
+            path = (
+                event.file_path
+                or arguments.get("file_path")
+                or arguments.get("notebook_path")
+            )
+            if not isinstance(path, str) or not path:
+                return PolicyDecision.deny(
+                    "Ticket-flow safeguard cannot identify the edited file."
+                )
+            arguments = {**arguments, "file_path": path}
+        case _:
+            return PolicyDecision.allow()
+    event_payload = {
+        **payload,
+        "tool_name": name,
+        "cwd": event.workspace_root,
+        "tool_input": arguments,
+    }
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(Path(__file__).parent / "ticket-flow" / "codex-workflow.py"),
+                "pre",
+            ],
+            input=json.dumps(event_payload),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+            env={
+                **os.environ,
+                "CODEX_PROJECT_ROOT": event.workspace_root,
+                "WORKFLOW_PLAN_PATHS": os.pathsep.join(plan_paths),
+            },
+        )
+        return (
+            PolicyDecision.allow()
+            if result.returncode == 0
+            else PolicyDecision.deny(
+                result.stderr.strip()
+                or "Ticket-flow safeguard could not verify the action."
+            )
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return PolicyDecision.deny(f"Ticket-flow safeguard is unavailable: {exc}")
 
 
 def _evaluate_work_context(event: CanonicalToolEvent) -> PolicyDecision:
@@ -181,7 +277,17 @@ def _evaluate_work_context(event: CanonicalToolEvent) -> PolicyDecision:
             return PolicyDecision.deny(
                 "Branch does not match the configured work-item convention and cannot be mapped to a tracker item."
             )
-        item = tracker.get_work_item(_provider_ref(config.tracker, key))
+        branch_item = tracker.get_work_item(_provider_ref(config.tracker, key))
+        selected = _selected_ticket(event)
+        item = (
+            tracker.get_work_item(_provider_ref(config.tracker, selected))
+            if selected
+            else branch_item
+        )
+        if not belongs_to_branch(item, branch_item):
+            return PolicyDecision.deny(
+                "The selected ticket is not associated with this branch."
+            )
         if item.state.value != "in_progress":
             return PolicyDecision.deny(
                 f"Work item {item.key} must be in progress before code changes are allowed."
@@ -254,7 +360,7 @@ def _validate_checkout_convention(command: str, project_root: str) -> PolicyDeci
     return PolicyDecision.allow()
 
 
-def _evaluate_completion(event: CanonicalToolEvent) -> PolicyDecision:
+def _evaluate_completion(event: CanonicalToolEvent, ref: object) -> PolicyDecision:
     try:
         config = load_config(Path(event.workspace_root))
         if not config.tracking_enabled:
@@ -265,7 +371,32 @@ def _evaluate_completion(event: CanonicalToolEvent) -> PolicyDecision:
             return PolicyDecision.deny(
                 "Cannot complete a work item without a mapped ticket branch."
             )
-        item = tracker.get_work_item(_provider_ref(config.tracker, key))
+        match ref:
+            case str(target) if target.strip():
+                item = tracker.get_work_item(_provider_ref(config.tracker, target))
+            case _:
+                return PolicyDecision.deny(
+                    "Cannot complete a work item without its tracker reference."
+                )
+        branch_item = tracker.get_work_item(_provider_ref(config.tracker, key))
+        selected = _selected_ticket(event)
+        match (
+            belongs_to_branch(item, branch_item),
+            item.id == branch_item.id,
+            selected,
+        ):
+            case (False, _, _):
+                return PolicyDecision.deny(
+                    f"Work item {item.key} is not the branch item or its direct child."
+                )
+            case (True, _, str(bound)) if bound != item.key:
+                return PolicyDecision.deny(
+                    f"Work item {item.key} is not the ticket selected for this branch."
+                )
+            case (True, False, None):
+                return PolicyDecision.deny(
+                    f"Work item {item.key} is not the ticket selected for this branch."
+                )
         kinds = {
             _artifact_kind(artifact.kind)
             for artifact in tracker.list_artifacts(item.id)
@@ -280,6 +411,27 @@ def _evaluate_completion(event: CanonicalToolEvent) -> PolicyDecision:
         return PolicyDecision.deny(
             f"Workflow integration unavailable ({exc.code}): {exc}"
         )
+
+
+def _selected_ticket(event: CanonicalToolEvent) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "config", "--local", "--get", "workflow.ticketFlow"],
+            cwd=event.workspace_root,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        match json.loads(result.stdout) if result.returncode == 0 else None:
+            case {"branch": branch, "work_item": str(item)} if (
+                branch == event.branch and item
+            ):
+                return item
+            case _:
+                return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
 
 
 def _provider_ref(tracker_config: dict[str, Any], key: str) -> str:

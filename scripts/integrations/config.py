@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,32 +43,15 @@ def load_config(project_root: Path | None = None) -> IntegrationConfig:
     root = (project_root or _discover_project_root()).resolve()
     explicit = os.environ.get("CODEX_WORKFLOWS_CONFIG", "").strip()
     path = Path(explicit).expanduser() if explicit else config_path(root)
-    if not path.is_file():
+    if not path.is_file() and not path.with_name(path.name + ".last-good").is_file():
         raise IntegrationError(
             "not_configured",
             f"Integration setup is missing at {path}. Run bootstrap with a tracker and SCM selection.",
         )
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise IntegrationError(
-            "invalid_config", f"Could not read integration configuration: {exc}"
-        ) from exc
-    if not isinstance(raw, dict) or raw.get("schemaVersion") != 1:
-        raise IntegrationError(
-            "invalid_config", "Integration configuration must declare schemaVersion 1."
-        )
-    tracker = raw.get("tracker")
-    scm = raw.get("scm")
-    branch_template = raw.get("branchTemplate")
-    if not isinstance(tracker, dict) or not tracker.get("adapter"):
-        raise IntegrationError("invalid_config", "tracker.adapter is required.")
-    if not isinstance(scm, dict) or not scm.get("adapter"):
-        raise IntegrationError("invalid_config", "scm.adapter is required.")
-    if not isinstance(branch_template, str) or "{key}" not in branch_template:
-        raise IntegrationError(
-            "invalid_config", "branchTemplate must be a string containing {key}."
-        )
+    raw = _recoverable_config(path)
+    tracker = raw["tracker"]
+    scm = raw["scm"]
+    branch_template = raw["branchTemplate"]
     if "branchPattern" not in tracker:
         tracker = {**tracker, "branchPattern": branch_template}
     tracker = {**tracker, "projectRoot": str(root)}
@@ -75,14 +61,106 @@ def load_config(project_root: Path | None = None) -> IntegrationConfig:
     return IntegrationConfig(1, tracker, scm, branch_template, root)
 
 
+def _validated_config(text: str) -> dict[str, Any]:
+    raw = json.loads(text)
+    if not isinstance(raw, dict) or raw.get("schemaVersion") != 1:
+        raise ValueError("configuration must declare schemaVersion 1")
+    if not isinstance(raw.get("tracker"), dict) or not raw["tracker"].get("adapter"):
+        raise ValueError("tracker.adapter is required")
+    if not isinstance(raw.get("scm"), dict) or not raw["scm"].get("adapter"):
+        raise ValueError("scm.adapter is required")
+    template = raw.get("branchTemplate")
+    if not isinstance(template, str) or "{key}" not in template:
+        raise ValueError("branchTemplate must contain {key}")
+    options = raw["tracker"].get("ticketFlow")
+    if options is not None:
+        if not isinstance(options, dict) or not isinstance(
+            options.get("enabled", False), bool
+        ):
+            raise ValueError("tracker.ticketFlow must contain a boolean enabled value")
+        paths = options.get("planPaths", [])
+        if not isinstance(paths, list) or any(
+            not isinstance(path, str)
+            or not path
+            or os.path.isabs(path)
+            or ".." in Path(path).parts
+            or os.pathsep in path
+            for path in paths
+        ):
+            raise ValueError("ticket-flow plan paths must be relative directories")
+    return raw
+
+
+def _atomic_config_write(path: Path, content: str) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing to replace a symlink: {path}")
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+        os.replace(name, path)
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+
+
+def _recoverable_config(path: Path) -> dict[str, Any]:
+    backup = path.with_name(path.name + ".last-good")
+    content = None
+    try:
+        content = path.read_text(encoding="utf-8")
+        raw = _validated_config(content)
+    except (OSError, ValueError, TypeError) as error:
+        return _restore_config(path, backup, error, content)
+    try:
+        if not backup.is_file() or backup.read_text(encoding="utf-8") != content:
+            _atomic_config_write(backup, content)
+    except OSError as error:
+        sys.stderr.write(
+            f"Could not save a recovery copy of {path}: {error}. Make its directory writable to enable automatic recovery.\n"
+        )
+    return raw
+
+
+def _restore_config(
+    path: Path, backup: Path, cause: Exception, original: str | None
+) -> dict[str, Any]:
+    try:
+        if backup.is_symlink():
+            raise OSError("the recovery copy is a symlink")
+        content = backup.read_text(encoding="utf-8")
+        raw = _validated_config(content)
+        if path.is_symlink():
+            raise OSError("the configuration is a symlink")
+        if path.exists():
+            if original is None or path.read_text(encoding="utf-8") != original:
+                raise OSError("the configuration changed during recovery")
+            invalid = path.with_name(f"{path.name}.invalid-{time.time_ns()}")
+            fd = os.open(invalid, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(original)
+            if path.read_text(encoding="utf-8") != original:
+                raise OSError("the configuration changed during recovery")
+        elif original is not None:
+            raise OSError("the configuration disappeared during recovery")
+        _atomic_config_write(path, content)
+        return raw
+    except (OSError, ValueError, TypeError) as error:
+        raise IntegrationError(
+            "invalid_config",
+            f"Could not recover {path}: {cause}. Restore a valid configuration or rerun bootstrap; recovery copy: {backup} ({error}).",
+        ) from error
+
+
 def write_config(project_root: Path, payload: dict[str, Any]) -> Path:
     if payload.get("schemaVersion") != 1:
         raise ValueError("configuration schemaVersion must be 1")
     path = config_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    _validated_config(content)
+    _atomic_config_write(path, content)
+    _atomic_config_write(path.with_name(path.name + ".last-good"), content)
     return path
 
 
@@ -90,6 +168,7 @@ def set_tracking_mode(project_root: Path, mode: str) -> IntegrationConfig:
     if mode not in {"enforced", "skipped"}:
         raise ValueError("tracking mode must be 'enforced' or 'skipped'")
     path = config_path(project_root)
+    load_config(project_root)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
