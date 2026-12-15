@@ -798,6 +798,10 @@ def _activation_work_item(
         str(value.get("title") or fields.get("System.Title") or ""),
         canonical_kind,
         canonical_state,
+        url=value.get("url"),
+        description=str(
+            value.get("description") or fields.get("System.Description") or ""
+        ),
         parent_id=next(iter(parent_ids), None),
         provider_data=value,
     )

@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.integrations.activation import apply_activation, plan_activation
+from scripts.integrations.activation import plan_activation
 from scripts.integrations.adapters import AzureDevOpsTrackerAdapter, tracker_adapter
 from scripts.integrations.config import load_config
 from scripts.integrations.contracts import IntegrationError
@@ -328,8 +328,19 @@ class AzureActivationTests(unittest.TestCase):
             plan = plan_activation(tracker, "2", reconcile=False)
             self.assertEqual([step.id for step in plan.items], ["2", "1"])
             self.assertEqual(writes, [])
-            result = apply_activation(tracker, plan)
-        self.assertEqual(result["confirmedIds"], ["2", "1"])
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                configure(root, "json")
+                with patch(
+                    "scripts.integrations.gateway.tracker_adapter", return_value=tracker
+                ):
+                    result = handle_call(
+                        "tracker_transition_work_item",
+                        {"ref": "2", "state": "in_progress"},
+                        project_root=root,
+                    )
+        self.assertEqual(result["id"], "2")
+        self.assertEqual(result["state"], "in_progress")
         self.assertEqual(
             writes,
             [

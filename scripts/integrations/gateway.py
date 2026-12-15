@@ -240,7 +240,7 @@ def handle_call(
                 result = apply_activation(tracker, plan)
                 if result["status"] != "activated":
                     raise IncompleteActivation(result)
-                return _serialize(tracker.get_work_item(plan.items[0].id))
+                return _serialize(tracker.get_activation_item(plan.items[0].id))
             case "tracker_transition_work_item":
                 return _serialize(
                     tracker.transition_work_item(args["ref"], args["state"])
