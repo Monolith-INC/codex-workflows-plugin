@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.28
+
+### Linked Markdown synchronization
+
+- Added Azure revision-guarded updates, read-back, offline replay, and explicit conflict resolution. Linear can refresh and queue local changes.
+- Added task adoption by stable source identity and reviewed bulk description formatting.
+- Moved provider calls outside the board lock and rechecked local completion evidence before applying or sending Done.
+
 ## 0.5.27
 
 ### Markdown local tracker
