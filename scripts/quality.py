@@ -35,6 +35,17 @@ def check() -> None:
         "-p",
         "test_*.py",
     )
+    _run(
+        sys.executable,
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "scripts/ticket-flow/tests",
+        "-p",
+        "test_*.py",
+    )
+    _run("bash", "scripts/ticket-flow/tests/require-ticket-branch.test.sh")
     _run("npm", "run", "lint:markdown")
 
 

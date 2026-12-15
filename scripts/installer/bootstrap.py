@@ -77,20 +77,29 @@ def install_from_source(source_root: Path, dest: Path) -> None:
     _restore_project_config(dest, preserved)
 
 
-def _preserve_project_config(dest: Path) -> str | None:
-    """Keep project integration choices while replacing managed runtime files."""
-    path = dest / "integrations.json"
-    try:
-        return path.read_text(encoding="utf-8") if path.is_file() else None
-    except OSError:
-        return None
+def _preserve_project_config(dest: Path) -> dict[str, bytes]:
+    """Preserve configuration and recovery evidence while replacing the runtime."""
+    if not dest.is_dir():
+        return {}
+    names = ("integrations.json", "integrations.json.last-good")
+    files = tuple(dest / name for name in names) + tuple(
+        dest.glob("integrations.json.invalid-*")
+    )
+    if any(path.is_symlink() for path in files):
+        raise OSError(
+            "Cannot safely preserve a symlinked configuration during upgrade."
+        )
+    return {path.name: path.read_bytes() for path in files if path.is_file()}
 
 
-def _restore_project_config(dest: Path, content: str | None) -> None:
-    if content is None:
+def _restore_project_config(dest: Path, contents: dict[str, bytes]) -> None:
+    if not contents:
         return
     dest.mkdir(parents=True, exist_ok=True)
-    (dest / "integrations.json").write_text(content, encoding="utf-8")
+    for name, content in contents.items():
+        fd = os.open(dest / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
 
 
 def strip_managed_hooks(config: dict, script_names: set[str]) -> dict:
@@ -469,11 +478,9 @@ def configure_integrations(
         tracker_cfg["mappings"] = confirm_mappings
         payload["tracker"] = tracker_cfg
 
-    path = project_dest / ".codex-workflows" / "integrations.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    from scripts.integrations.config import write_config
+
+    path = write_config(project_dest, payload)
     if payload["tracker"].get("adapter") == "local_tracker":
         _initialize_local_tracker(project_dest, payload["tracker"])
     return path

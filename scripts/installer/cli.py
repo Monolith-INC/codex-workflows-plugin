@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -232,7 +233,7 @@ def install(
                                 {
                                     "type": "command",
                                     "command": hook_command,
-                                    "timeout": 5,
+                                    "timeout": 15,
                                 }
                             ],
                         }
@@ -263,7 +264,7 @@ def install(
                                 {
                                     "type": "command",
                                     "command": hook_command,
-                                    "timeout": 5,
+                                    "timeout": 15,
                                     "statusMessage": "Checking workflow policy",
                                 }
                             ],
@@ -271,6 +272,20 @@ def install(
                     ]
                 }
             }
+        if normalized_target in {Target.CODEX, Target.CLAUDE}:
+            post_script = plugin_root / "scripts" / "ticket-flow" / "post-hook.py"
+            desired_hooks["hooks"]["PostToolUse"] = [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f"python3 {shlex.quote(str(post_script))}",
+                            "timeout": 15,
+                        }
+                    ],
+                }
+            ]
         merged_config = (
             merge_cursor_hooks(existing_hooks, desired_hooks)
             if normalized_target == Target.CURSOR
