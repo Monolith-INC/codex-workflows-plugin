@@ -21,6 +21,11 @@ from .adapters import tracker_adapter
 from .board_files import FileEdit, confined, read_text
 from .config import load_config
 from .contracts import WORK_ITEM_ROLES, IntegrationError, WorkItemKind
+from .tracker_bindings import (
+    read_tracker_attachment,
+    read_tracker_children,
+    read_tracker_item,
+)
 
 
 @dataclass(frozen=True)
@@ -242,11 +247,6 @@ def _remote(project: Path, scope: str, entry: dict[str, Any]) -> Source:
     primary = load_config(project).tracker
     configured = primary.get("importSources", {})
     config = configured.get(scope) if isinstance(configured, dict) else None
-    config = config or (
-        primary
-        if primary.get("adapter") != "local_tracker" and primary.get("scope") == scope
-        else None
-    )
     if (
         not isinstance(config, dict)
         or config.get("scope") != scope
@@ -260,7 +260,7 @@ def _remote(project: Path, scope: str, entry: dict[str, Any]) -> Source:
     if provider == "azure_devops" and not re.fullmatch(r"[0-9]+", ref):
         raise ValueError("Azure reference must be numeric.")
     adapter = tracker_adapter(config)
-    item = adapter.get_work_item(ref)
+    item = read_tracker_item(adapter, ref)
     if provider == "azure_devops" and item.id != str(int(ref)):
         raise ValueError("Provider returned a different item.")
     expected = _text(config.get("project")) if provider == "azure_devops" else None
@@ -269,8 +269,8 @@ def _remote(project: Path, scope: str, entry: dict[str, Any]) -> Source:
     issues, context, attachments = (), (), ()
     if source.kind == "task" and source.parent:
         try:
-            parent = adapter.get_work_item(source.parent)
-            siblings = adapter.list_children(source.parent)
+            parent = read_tracker_item(adapter, source.parent)
+            siblings = read_tracker_children(adapter, parent)
             context = tuple(
                 f"{candidate.id}: {_provider_data(candidate, expected)['title']}"
                 for candidate in (parent, *siblings)
@@ -294,13 +294,7 @@ def _remote(project: Path, scope: str, entry: dict[str, Any]) -> Source:
     )
     for url, name in refs:
         try:
-            result = adapter._call("get_attachment", {"url": url})
-            encoded = result.get("content_base64") if isinstance(result, dict) else None
-            if (
-                not isinstance(encoded, str)
-                or len(base64.b64decode(encoded, validate=True)) > 16 * 1024 * 1024
-            ):
-                raise ValueError("Attachment response is unavailable or too large.")
+            encoded = base64.b64encode(read_tracker_attachment(adapter, url)).decode()
             attachments += (
                 {"source": url, "name": str(name), "content_base64": encoded},
             )
@@ -564,6 +558,15 @@ def preview_import(
     store: Any, project: Path, manifest: dict[str, Any], merges: tuple[str, ...] = ()
 ) -> dict[str, Any]:
     sources, issues = read_sources(project, manifest)
+    return preview_sources(store, sources, issues, merges)
+
+
+def preview_sources(
+    store: Any,
+    sources: tuple[Source, ...],
+    issues: tuple[dict[str, str], ...],
+    merges: tuple[str, ...] = (),
+) -> dict[str, Any]:
     return _display(_plan(store, sources, issues, tuple(merges)))
 
 
@@ -619,8 +622,23 @@ def apply_import(
     merges: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     sources, issues = read_sources(project, manifest)
+    return apply_sources(store, sources, issues, digest, merges)
+
+
+def apply_sources(
+    store: Any,
+    sources: tuple[Source, ...],
+    issues: tuple[dict[str, str], ...],
+    digest: str,
+    merges: tuple[str, ...] = (),
+    *,
+    guard: Any = None,
+) -> dict[str, Any]:
+    """Apply already-read sources using the normal digest-checked transaction."""
 
     def commit(board: Any) -> dict[str, Any]:
+        if guard is not None:
+            guard(board)
         plan = _plan(board, sources, issues, tuple(merges))
         if not digest or digest != plan["digest"]:
             raise IntegrationError(
