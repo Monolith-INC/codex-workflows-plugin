@@ -140,6 +140,15 @@ else:
             "{invalid",
         )
 
+    def test_corrupt_binding_does_not_restore_another_active_branch(self):
+        self.flow("start", A)
+        self.git(self.repo, "switch", "-q", "-c", B)
+        self.git(self.repo, "config", "workflow.ticketFlow", "{invalid")
+        self.assertIn("restore a verified ticket record", self.flow("key", code=2))
+        self.assertEqual(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlow"), "{invalid"
+        )
+
     def test_corrupt_binding_does_not_restore_an_idle_backup(self):
         self.git(self.repo, "config", "workflow.ticketFlow", "{invalid")
         self.git(self.repo, "config", "workflow.ticketFlowLastGood", "null")

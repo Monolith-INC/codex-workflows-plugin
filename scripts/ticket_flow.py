@@ -96,6 +96,17 @@ def read_or_restore_binding(repo: Path) -> str | None:
     backup = _git_config(repo, "--get", "workflow.ticketFlowLastGood")
     if backup.returncode != 0 or not _valid_active_binding(backup.stdout):
         return raw
+    saved = json.loads(backup.stdout)
+    branch = subprocess.run(
+        ["git", "branch", "--show-current"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if branch.returncode or branch.stdout.strip() not in {"main", saved["branch"]}:
+        return raw
     _preserve_or_restore(repo, raw, "--add", "workflow.ticketFlowInvalid", raw)
     _preserve_or_restore(repo, raw, "workflow.ticketFlow", backup.stdout.strip())
     return backup.stdout.strip()
