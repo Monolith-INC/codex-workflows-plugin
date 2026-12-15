@@ -317,7 +317,7 @@ runner before publishing.
    draft exists, the agent asks for the title, requirements, acceptance
    criteria, constraints, and optional parent work item.
 2. The skill creates or fetches the tracker item, creates/checks out the branch
-   from the configured template, and moves the item to `in_progress`.
+   from the configured template, and activates the item and its eligible ancestors.
 3. The skill publishes the accepted implementation plan or design artifact
    before code changes.
 4. Implement and verify. Hooks keep the branch tied to that one work item.
@@ -340,6 +340,8 @@ Use `.codex-workflows/scripts/ticket-flow/ticket-flow.py` from the project
 checkout. Run `start <branch> --ticket <ticket>` when a branch named for a
 feature delivers a child story. The tracker verifies the relationship. For an
 already registered branch, use `select <ticket>` before recording delivery.
+After branch registration, continue with `/start-ticket` for the selected
+item. Branch registration alone does not change tracker state.
 `closeout <PR>` verifies the current branch tip and merged revision. After the
 selected ticket is Done, `finish --done <ticket>` closes its branch record and
 session. A parent feature stays active when its child is delivered.

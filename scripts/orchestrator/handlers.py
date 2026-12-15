@@ -121,7 +121,8 @@ def handle_start_ticket(invocation: Invocation) -> HandlerResult:
                 "Create and check out a work-item branch from the "
                 "bootstrap-selected template, substituting the created ticket "
                 "key and a concise slug.",
-                "Transition the created work item to logical in_progress.",
+                "Preview the item and ancestor activation with tracker_activate_work_item, "
+                "then apply its approved planId as expectedPlan. Stop on incomplete activation.",
                 "Generate and publish the required specification artifacts "
                 "before implementation writes.",
             ]
@@ -133,7 +134,8 @@ def handle_start_ticket(invocation: Invocation) -> HandlerResult:
                 "Create or switch to a work-item branch from the "
                 "bootstrap-selected template when the current branch does not "
                 "map to this ticket.",
-                "Transition the work item to logical in_progress.",
+                "Preview the item and ancestor activation with tracker_activate_work_item, "
+                "then apply its approved planId as expectedPlan. Stop on incomplete activation.",
                 "Generate and publish any missing specification artifacts "
                 "before implementation writes.",
             ]

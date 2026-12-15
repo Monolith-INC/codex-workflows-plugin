@@ -376,7 +376,9 @@ else:
         self.assertIn(
             "direct child", self.flow("start", name, "--ticket", unrelated.key, code=2)
         )
-        self.flow("start", name, "--ticket", story.key)
+        output = self.flow("start", name, "--ticket", story.key)
+        self.assertIn(f"/start-ticket {story.key}", output)
+        self.assertEqual(store.get_work_item(story.id).state, "backlog")
         self.assertEqual(self.flow("key").strip(), story.key)
         record = json.loads(
             self.git(self.repo, "config", "--get", "workflow.ticketFlow")

@@ -102,11 +102,35 @@ running in untracked mode.
 ## Work checkpoint
 
 1. Resolve the current branch to exactly one tracker work-item key.
-2. Fetch the work item and transition it to logical `in_progress`.
+2. Preview and apply the selected work item’s activation with
+   `tracker_activate_work_item`. Wait for confirmation before implementation.
 3. Publish specification artifacts through the tracker adapter.
 4. Implement and verify on the configured branch.
 5. Create/link a pull request through the SCM adapter.
 6. Publish resolution and verification artifacts, then request logical `done`.
+
+### Activation and reconciliation
+
+An Epic, Feature, Story, Bug, or Task can be activated directly. Activation
+changes the selected item and its eligible Backlog or Ready ancestors. An
+already Active ancestor is skipped, and traversal continues to its parent.
+Descendants, siblings, and dependency links are outside this operation.
+A Done or Canceled ancestor blocks activation before writes. Reopening it
+requires a separate decision.
+
+Call `tracker_activate_work_item` with `ref` to preview the ordered plan. Apply
+the returned `planId` as `expectedPlan` after the project's authorization. The
+gateway rejects changed plans. If a write fails or cannot be confirmed, the
+result includes confirmed and pending IDs. Preview again against fresh tracker
+state before retrying. An already Active target can use `reconcile: true` to
+activate missing ancestors without repeating the target transition. This is
+also the manual recovery path for an activation made in an external tracker.
+
+Generic tracker transitions to `in_progress` use the same activation rule.
+Activation results identify the originating ticket and never issue approval to
+implement a ticket. Project-specific approval receipts remain separate. Each
+adapter uses its configured permissions and provider operations. Preflight and
+read-back do not make a series of remote writes transactional.
 
 Example branch and item flow:
 
