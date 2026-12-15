@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.29
+
+### Ticket delivery and recovery
+
+- Added plugin-owned ticket-flow safeguards and host hooks with explicit branch-to-ticket association.
+- Added automatic restoration from the last valid integration configuration, retaining invalid input for diagnosis.
+
 ## 0.5.28
 
 ### Linked Markdown synchronization
