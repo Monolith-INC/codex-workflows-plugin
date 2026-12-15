@@ -70,10 +70,18 @@ def branch(repo: Path) -> str:
 
 
 def current(repo: Path) -> Ticket | None:
-    result = run(repo, "git", "config", "--local", "--get", STATE, accepted=(0, 1))
-    if result.returncode == 1 or result.stdout.strip() == "null":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ticket_flow import read_or_restore_binding
+
+    raw = read_or_restore_binding(repo)
+    if raw is None or raw == "null":
         return None
-    record = json.loads(result.stdout)
+    try:
+        record = json.loads(raw)
+    except ValueError as error:
+        raise Refusal(
+            "Run `git config --local --get workflow.ticketFlow` and restore a verified ticket record."
+        ) from error
     if not isinstance(record, dict):
         raise Refusal("The active ticket record is unreadable.")
     item = record.get("work_item", "")
@@ -93,9 +101,9 @@ def current(repo: Path) -> Ticket | None:
 
 
 def save(repo: Path, ticket: Ticket | None) -> str:
-    return git(
-        repo, "config", "--local", STATE, json.dumps(asdict(ticket) if ticket else None)
-    )
+    value = json.dumps(asdict(ticket) if ticket else None)
+    git(repo, "config", "--local", "workflow.ticketFlowLastGood", value)
+    return git(repo, "config", "--local", STATE, value)
 
 
 @contextmanager

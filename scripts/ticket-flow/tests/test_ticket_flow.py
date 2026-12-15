@@ -127,6 +127,27 @@ else:
         self.git(self.repo, "worktree", "add", "-q", str(other), "main")
         self.assertIn(A, self.flow("start", B, cwd=other, code=2))
 
+    def test_corrupt_active_binding_recovers_without_losing_the_invalid_value(self):
+        self.flow("start", A)
+        original = self.git(self.repo, "config", "--get", "workflow.ticketFlow")
+        self.git(self.repo, "config", "workflow.ticketFlow", "{invalid")
+        self.assertEqual(self.flow("key").strip(), "WORK-1")
+        self.assertEqual(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlow"), original
+        )
+        self.assertEqual(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlowInvalid"),
+            "{invalid",
+        )
+
+    def test_corrupt_binding_does_not_restore_an_idle_backup(self):
+        self.git(self.repo, "config", "workflow.ticketFlow", "{invalid")
+        self.git(self.repo, "config", "workflow.ticketFlowLastGood", "null")
+        self.assertIn("restore a verified ticket record", self.flow("key", code=2))
+        self.assertEqual(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlow"), "{invalid"
+        )
+
     def test_supports_other_ticket_categories_and_numeric_keys(self):
         name = "user-story/0019-example"
         self.flow("start", name)

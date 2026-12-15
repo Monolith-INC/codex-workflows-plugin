@@ -2,7 +2,11 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from scripts.hook_runtime import _evaluate_work_context, evaluate_event
+from scripts.hook_runtime import (
+    _evaluate_work_context,
+    _selected_ticket,
+    evaluate_event,
+)
 from scripts.policy.events import CanonicalToolEvent
 
 
@@ -70,6 +74,19 @@ class CompletionGuardTests(TestCase):
     def test_missing_target_is_rejected(self):
         self.assertFalse(self.decision(None).allowed)
 
+    def test_invalid_binding_cannot_complete_parent(self):
+        self.artifacts["FEATURE-1"] = self.artifacts["STORY-1"]
+        config = SimpleNamespace(tracking_enabled=True, tracker={})
+        with (
+            patch("scripts.hook_runtime.load_config", return_value=config),
+            patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch("scripts.hook_runtime._selected_ticket", return_value=""),
+        ):
+            result = evaluate_event(
+                self.event, {"arguments": {"ref": "FEATURE-1", "state": "done"}}
+            )
+        self.assertFalse(result.allowed)
+
     def test_parent_cannot_close_while_story_is_selected(self):
         self.artifacts["FEATURE-1"] = self.artifacts["STORY-1"]
         self.assertFalse(self.decision("FEATURE-1").allowed)
@@ -94,6 +111,37 @@ class WorkContextTests(TestCase):
             result = _evaluate_work_context(self.event)
         self.assertFalse(result.allowed)
         self.assertIn("STORY-1", result.reason)
+
+
+class TicketBindingTests(TestCase):
+    def test_invalid_or_other_branch_binding_is_not_treated_as_missing(self):
+        event = CanonicalToolEvent(
+            client="codex",
+            tool_name="Write",
+            workspace_root="/project",
+            branch="feature/FEATURE-1-example",
+        )
+        for value in (
+            "{invalid",
+            '{"branch":"feature/FEATURE-2-other","work_item":"STORY-2"}',
+        ):
+            with (
+                self.subTest(value=value),
+                patch(
+                    "scripts.hook_runtime.read_or_restore_binding", return_value=value
+                ),
+            ):
+                self.assertEqual(_selected_ticket(event), "")
+
+    def test_unset_binding_is_distinct_from_invalid(self):
+        event = CanonicalToolEvent(
+            client="codex",
+            tool_name="Write",
+            workspace_root="/project",
+            branch="feature/FEATURE-1-example",
+        )
+        with patch("scripts.hook_runtime.read_or_restore_binding", return_value=None):
+            self.assertIsNone(_selected_ticket(event))
 
 
 class ParentNormalizationTests(TestCase):

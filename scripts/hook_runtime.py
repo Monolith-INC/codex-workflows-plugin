@@ -32,7 +32,7 @@ from integrations.contracts import IntegrationError
 from policy import CanonicalToolEvent, PolicyDecision
 from policy.git_branch_guard import evaluate_git_branch_guard
 from policy.git_stack_merge_guard import evaluate_git_stack_merge_guard
-from ticket_flow import belongs_to_branch
+from ticket_flow import belongs_to_branch, read_or_restore_binding, selected_binding
 
 LOG_FILE = "/tmp/codex_hook_debug.log"
 _WRITE_TOOLS = frozenset(
@@ -279,6 +279,10 @@ def _evaluate_work_context(event: CanonicalToolEvent) -> PolicyDecision:
             )
         branch_item = tracker.get_work_item(_provider_ref(config.tracker, key))
         selected = _selected_ticket(event)
+        if selected == "":
+            return PolicyDecision.deny(
+                "The branch ticket binding is invalid. Run `git config --local --get workflow.ticketFlow` and restore a verified ticket record."
+            )
         item = (
             tracker.get_work_item(_provider_ref(config.tracker, selected))
             if selected
@@ -385,6 +389,10 @@ def _evaluate_completion(event: CanonicalToolEvent, ref: object) -> PolicyDecisi
             item.id == branch_item.id,
             selected,
         ):
+            case (_, _, ""):
+                return PolicyDecision.deny(
+                    "The branch ticket binding is invalid. Run `git config --local --get workflow.ticketFlow` and restore a verified ticket record."
+                )
             case (False, _, _):
                 return PolicyDecision.deny(
                     f"Work item {item.key} is not the branch item or its direct child."
@@ -415,23 +423,12 @@ def _evaluate_completion(event: CanonicalToolEvent, ref: object) -> PolicyDecisi
 
 def _selected_ticket(event: CanonicalToolEvent) -> str | None:
     try:
-        result = subprocess.run(
-            ["git", "config", "--local", "--get", "workflow.ticketFlow"],
-            cwd=event.workspace_root,
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
+        raw = read_or_restore_binding(Path(event.workspace_root))
+        return (
+            selected_binding(json.loads(raw), event.branch) if raw is not None else None
         )
-        match json.loads(result.stdout) if result.returncode == 0 else None:
-            case {"branch": branch, "work_item": str(item)} if (
-                branch == event.branch and item
-            ):
-                return item
-            case _:
-                return None
     except (OSError, subprocess.SubprocessError, ValueError):
-        return None
+        return ""
 
 
 def _provider_ref(tracker_config: dict[str, Any], key: str) -> str:
