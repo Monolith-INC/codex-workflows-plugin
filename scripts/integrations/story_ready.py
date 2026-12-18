@@ -207,6 +207,7 @@ def preview_story_ready(
             result.reason or "Ready prerequisites were not verified.",
         )
     scope = _scope(adapter)
+    _validate_owned_scope(config, scope)
     snapshot = {
         "id": story.id,
         "key": story.key,
@@ -328,8 +329,82 @@ def _confirmed(
     return restored == snapshot
 
 
+def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
+    connection = config.tracker.get("connection")
+    args = connection.get("args") if isinstance(connection, dict) else None
+    command = connection.get("command") if isinstance(connection, dict) else None
+    if not (
+        isinstance(command, str)
+        and re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(command).name)
+        and isinstance(args, list)
+        and args
+        and isinstance(args[0], str)
+        and Path(args[0]).resolve()
+        == Path(__file__).with_name("run_local_tracker.py").resolve()
+    ):
+        return False
+    kinds = checkpoint_kinds(config)
+    checkpoint = request.get("checkpoint")
+    expected = request.get("expectedReady")
+    return (
+        request.get("operation") == "commit_checkpoint"
+        and request.get("to") in ("ready", "in_progress")
+        and isinstance(checkpoint, dict)
+        and checkpoint.get("kind") == kinds["ready"]
+        and request.get("activeKind") == kinds["ready"]
+    ) or (
+        request.get("operation") == "transition_work_item"
+        and request.get("state") == "in_progress"
+        and isinstance(expected, dict)
+        and isinstance(expected.get("marker"), dict)
+        and expected["marker"].get("kind") == kinds["start"]
+    )
+
+
+def _validate_owned_scope(config: Any, scope: dict[str, Any]) -> None:
+    """Bind the bundled transport to the configured project and board layout."""
+    connection = config.tracker.get("connection")
+    args = connection.get("args") if isinstance(connection, dict) else None
+    if not (
+        isinstance(args, list)
+        and args
+        and isinstance(args[0], str)
+        and Path(args[0]).resolve()
+        == Path(__file__).with_name("run_local_tracker.py").resolve()
+    ):
+        return
+    from .local_tracker import LocalTrackerStore
+
+    expected = LocalTrackerStore(
+        {**config.tracker, "projectRoot": str(config.project_root), "readOnly": True}
+    ).checkpoint_scope()
+    if (
+        scope.get("destination") != expected["destination"]
+        or scope.get("scope") != expected["scope"]
+    ):
+        raise IntegrationError(
+            "invalid_config",
+            "The bundled tracker transport does not match the configured project and board layout.",
+        )
+
+
 def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
+    _validate_owned_scope(config, scope)
     connection = config.tracker.get("checkpointConnection")
+    story_grant = False
+    if (
+        connection is None
+        and config.tracker.get("adapter") == "local_tracker"
+        and config.tracker.get("storageFormat", "json") == "json"
+        and scope.get("adapter") == "local"
+        and _bundled_story_connection(config, request)
+    ):
+        connection = {
+            **config.tracker["connection"],
+            "grantEnv": "CWP_LOCAL_STORY_CHECKPOINT_GRANT",
+            "tool": "commit_story_checkpoint",
+        }
+        story_grant = True
     if (
         connection is None
         and config.tracker.get("adapter") == "local_tracker"
@@ -357,7 +432,14 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
             "invalid_config", "The guarded checkpoint capability is incomplete."
         )
     grant = json.dumps(
-        {"destination": scope["destination"], "request": request},
+        {
+            "destination": scope["destination"],
+            **(
+                {"requestDigest": digest(request)}
+                if story_grant
+                else {"request": request}
+            ),
+        },
         separators=(",", ":"),
         ensure_ascii=False,
     )
@@ -414,7 +496,9 @@ def commit_story_ready(
     }
 
 
-def _branch(config: Any, key: str, item_id: str, adapter: Any) -> str:
+def _branch(
+    config: Any, key: str, item_id: str, adapter: Any, *, recover: bool = True
+) -> str:
     result = subprocess.run(
         ("git", "symbolic-ref", "--short", "HEAD"),
         cwd=config.project_root,
@@ -429,7 +513,7 @@ def _branch(config: Any, key: str, item_id: str, adapter: Any) -> str:
         )
     try:
         selected = scoped_branch_item(
-            config.project_root, config.tracker, branch, adapter
+            config.project_root, config.tracker, branch, adapter, recover=recover
         )
     except (OSError, ValueError) as error:
         raise IntegrationError("branch_not_verified", str(error)) from error

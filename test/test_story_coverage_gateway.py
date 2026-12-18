@@ -5,7 +5,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from scripts.integrations.discovery import mapping_presets
 from scripts.integrations.gateway import handle_call
@@ -117,11 +116,7 @@ class StoryCoverageGatewayTests(unittest.TestCase):
         self.assertEqual(tracker_identity(first), tracker_identity(upgraded))
         self.assertNotEqual(tracker_identity(first), tracker_identity(changed))
 
-    @patch(
-        "scripts.integrations.story_ready._scope",
-        return_value={"destination": "test-destination", "scope": None},
-    )
-    def test_reads_exact_requirements_and_children(self, _scope):
+    def test_reads_exact_requirements_and_children(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tracker = {
@@ -191,7 +186,9 @@ class StoryCoverageGatewayTests(unittest.TestCase):
             )
             self.assertEqual(preview["kind"], "story-ready-preview")
             write = ready_checkpoint_request(
-                preview["snapshot"], preview["approvalDigest"], None
+                preview["snapshot"],
+                preview["approvalDigest"],
+                preview["snapshot"]["providerScope"],
             )
             self.assertEqual(write["ref"], story.id)
             self.assertEqual(write["childIds"], [task.id])
@@ -202,7 +199,7 @@ class StoryCoverageGatewayTests(unittest.TestCase):
                 ready_checkpoint_request(
                     {**preview["snapshot"], "title": "changed"},
                     preview["approvalDigest"],
-                    None,
+                    preview["snapshot"]["providerScope"],
                 )
             self.assertEqual(
                 preview,

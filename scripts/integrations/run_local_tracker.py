@@ -16,9 +16,11 @@ for _path in (_REPO_ROOT, _SCRIPTS_DIR):
 
 from scripts.integrations.contracts import IntegrationError
 from scripts.integrations.local_tracker import LOCAL_TRACKER_TOOLS, LocalTrackerStore
+from scripts.integrations.story_ready import digest
 
 _PROTOCOL_VERSION = "2024-11-05"
 _GRANT_ENV = "CWP_LOCAL_DELIVERY_GRANT"
+_STORY_GRANT_ENV = "CWP_LOCAL_STORY_CHECKPOINT_GRANT"
 _SCOPE_TOOL = {
     "name": "checkpoint_scope",
     "description": "Read the local checkpoint destination.",
@@ -27,6 +29,15 @@ _SCOPE_TOOL = {
 _WRITE_TOOL = {
     "name": "commit_checkpoint",
     "description": "Commit the granted delivery checkpoint.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["request"],
+        "properties": {"request": {"type": "object"}},
+    },
+}
+_STORY_WRITE_TOOL = {
+    "name": "commit_story_checkpoint",
+    "description": "Commit the granted Ready or Start checkpoint.",
     "inputSchema": {
         "type": "object",
         "required": ["request"],
@@ -87,6 +98,24 @@ def _grant(store: LocalTrackerStore) -> dict[str, Any] | None:
     return None
 
 
+def _story_grant(store: LocalTrackerStore) -> dict[str, Any] | None:
+    try:
+        value = json.loads(os.environ.get(_STORY_GRANT_ENV, ""))
+        if (
+            isinstance(value, dict)
+            and set(value) == {"destination", "requestDigest"}
+            and isinstance(value["requestDigest"], str)
+            and len(value["requestDigest"]) == 71
+            and value["requestDigest"].startswith("sha256:")
+            and all(c in "0123456789abcdef" for c in value["requestDigest"][7:])
+            and value["destination"] == store.checkpoint_scope()["destination"]
+        ):
+            return value
+    except (ValueError, IntegrationError, KeyError, TypeError):
+        return None
+    return None
+
+
 def process_message(line: str, store: LocalTrackerStore) -> str:
     try:
         message = json.loads(line)
@@ -110,6 +139,7 @@ def process_message(line: str, store: LocalTrackerStore) -> str:
                     _SCOPE_TOOL,
                     _DONE_READ_TOOL,
                     *([_WRITE_TOOL] if _grant(store) is not None else []),
+                    *([_STORY_WRITE_TOOL] if _story_grant(store) is not None else []),
                     *([_DONE_WRITE_TOOL] if _done_grant(store) is not None else []),
                 ]
             }
@@ -171,6 +201,17 @@ def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> An
                     "The local delivery grant does not match this request.",
                 )
             return store.commit_delivery(args["request"])
+        case "commit_story_checkpoint":
+            request = args.get("request")
+            if not isinstance(request, dict) or _story_grant(store) != {
+                "destination": store.checkpoint_scope()["destination"],
+                "requestDigest": digest(request),
+            }:
+                raise IntegrationError(
+                    "unsupported_capability",
+                    "The local story checkpoint grant does not match this request.",
+                )
+            return store.commit_story_checkpoint(request)
         case "get_work_item":
             return store.get_work_item(args["ref"])
         case "search_work_items":
