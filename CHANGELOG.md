@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.32
+
+### Local tracker layout continuity
+
+- Preserve verified local JSON checkpoint scope and indexed artifact identities across the canonical capitalized layout migration.
+- Reject artifact filename collisions without overwriting existing data.
+
 ## 0.5.31
 
 ### Ticket lifecycle and tracker adapters
