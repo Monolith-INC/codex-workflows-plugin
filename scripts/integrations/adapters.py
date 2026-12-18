@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 from abc import ABC, abstractmethod
 from typing import Any
@@ -46,11 +45,26 @@ class TrackerAdapter(ABC):
         self, kind: str, title: str, description: str, parent_ref: str | None = None
     ) -> WorkItem: ...
 
+    def update_work_item(self, ref: str, changes: dict[str, str]) -> WorkItem:
+        raise IntegrationError(
+            "unsupported_capability",
+            "Neutral updates are not supported by this tracker.",
+        )
+
+    def find_create_request(self, request_key: str) -> WorkItem:
+        raise IntegrationError(
+            "unsupported_capability",
+            "Creation request lookup is not supported by this tracker.",
+        )
+
     @abstractmethod
     def transition_work_item(self, ref: str, state: str) -> WorkItem: ...
 
     def can_activate_work_items(self) -> bool:
-        return bool(self.bindings.get("transition_work_item"))
+        return bool(self.bindings.get("transition_work_item")) or (
+            isinstance(self.config.get("checkpointConnection"), dict)
+            and bool(self.bindings.get("checkpoint_scope"))
+        )
 
     def activate_work_item(self, item: WorkItem) -> None:
         self.transition_work_item(item.id, LogicalState.IN_PROGRESS.value)
@@ -67,7 +81,7 @@ class TrackerAdapter(ABC):
 
     def list_children(self, ref: str) -> list[WorkItem]:
         result = self._call("list_children", {"parent": ref})
-        return [_work_item(item, self.mappings) for item in _items(result)]
+        return [_work_item(item, self.mappings) for item in _complete_items(result)]
 
     def link_development_artifact(
         self, ref: str, artifact_url: str, artifact_type: str = "pull_request"
@@ -78,18 +92,13 @@ class TrackerAdapter(ABC):
         )
 
     def resolve_branch_key(self, branch: str) -> str | None:
-        pattern = self.config.get("branchPattern") or self.config.get("branch_template")
+        pattern = self.config.get("branchPattern")
+        pattern = self.config.get("branch_template") if pattern is None else pattern
         if not isinstance(pattern, str):
             return None
-        escaped = re.escape(pattern)
-        escaped = escaped.replace(
-            re.escape("{key}"), r"(?P<key>[A-Za-z][A-Za-z0-9_-]*-?[0-9]+|[0-9]+)"
-        )
-        escaped = escaped.replace(re.escape("{category}"), r"[A-Za-z0-9_-]+")
-        escaped = escaped.replace(re.escape("{slug}"), r"[A-Za-z0-9_-]+")
-        escaped = escaped.replace(re.escape("{user}"), r"[A-Za-z0-9_-]+")
-        match = re.fullmatch(escaped, branch)
-        return match.group("key") if match else None
+        from .branch_convention import branch_key
+
+        return branch_key(pattern, branch)
 
     def _call(self, operation: str, arguments: dict[str, Any]) -> Any:
         tool = self.bindings.get(operation)
@@ -102,20 +111,166 @@ class TrackerAdapter(ABC):
 
 
 class LinearTrackerAdapter(TrackerAdapter):
+    def _native(self) -> bool:
+        return self.bindings.get("get_work_item") == "get_issue" and (
+            self.bindings.get("create_work_item") == "save_issue"
+            or self.bindings.get("update_work_item") == "save_issue"
+        )
+
+    def _scope(self) -> dict[str, str]:
+        scope = {key: self.config.get(key) for key in ("team", "project")}
+        if not all(
+            isinstance(value, str) and value.strip() for value in scope.values()
+        ):
+            raise IntegrationError(
+                "invalid_scope", "Configure the Linear team and project."
+            )
+        return scope
+
+    def _scoped(self, item: Any) -> Any:
+        scope = self._scope()
+        if not isinstance(item, dict):
+            raise IntegrationError(
+                "source_scope_mismatch", "Linear did not return scoped issue data."
+            )
+
+        def matches(field: str) -> bool:
+            nested = item.get(field)
+            values = [
+                item.get(field + "Id"),
+                *(
+                    [nested.get("id"), nested.get("name"), nested.get("key")]
+                    if isinstance(nested, dict)
+                    else [nested]
+                ),
+            ]
+            return scope[field] in values
+
+        if not all(matches(field) for field in ("team", "project")):
+            raise IntegrationError(
+                "source_scope_mismatch",
+                "The Linear issue is outside the selected team or project.",
+            )
+        return item
+
+    def _native_item(self, value: Any) -> WorkItem:
+        self._scoped(value)
+        labels = value.get("labels")
+        if not isinstance(labels, list):
+            raise IntegrationError("unmapped_kind", "Linear issue has no kind labels.")
+        names = [
+            label
+            if isinstance(label, str)
+            else label.get("name")
+            if isinstance(label, dict)
+            else None
+            for label in labels
+        ]
+        defaults = {
+            "epic": "Epic",
+            "feature": "Feature",
+            "user_story": "Story",
+            "task": "Task",
+            "bug": "Bug",
+        }
+        matches = [
+            kind
+            for kind, label in defaults.items()
+            if self.mappings.get("kinds", {}).get(kind, label) in names
+        ]
+        if len(matches) != 1:
+            raise IntegrationError(
+                "unmapped_kind", "Linear issue needs exactly one configured kind label."
+            )
+        return _work_item(
+            {**value, "kind": matches[0]},
+            {
+                **self.mappings,
+                "kinds": {
+                    **{kind: kind for kind in defaults},
+                    **self.mappings.get("kinds", {}),
+                },
+            },
+        )
+
     def get_work_item(self, ref: str) -> WorkItem:
-        return _work_item(self._call("get_work_item", {"id": ref}), self.mappings)
+        value = self._call("get_work_item", {"id": ref})
+        if self._native() and self.config.get("team") and self.config.get("project"):
+            self._scoped(value)
+            if ref not in (
+                str(value.get("id") or ""),
+                str(value.get("identifier") or ""),
+            ):
+                raise IntegrationError(
+                    "source_scope_mismatch", "Linear returned a different issue."
+                )
+        return (
+            self._native_item(value)
+            if self._native() and self.config.get("team") and self.config.get("project")
+            else _work_item(value, self.mappings)
+        )
 
     def search_work_items(
         self, query: str, cursor: str | None = None
     ) -> dict[str, Any]:
-        return _page(
-            self._call("search_work_items", {"query": query, "cursor": cursor}),
-            self.mappings,
+        if (
+            not self._native()
+            or not self.config.get("team")
+            or not self.config.get("project")
+        ):
+            return _page(
+                self._call("search_work_items", {"query": query, "cursor": cursor}),
+                self.mappings,
+            )
+        args = {
+            **self._scope(),
+            "query": query,
+            "limit": 100,
+            **({"cursor": cursor} if cursor is not None else {}),
+        }
+        result = self._call("search_work_items", args)
+        if not isinstance(result, dict) or not isinstance(result.get("issues"), list):
+            raise IntegrationError(
+                "invalid_reply", "Linear did not return an issue page."
+            )
+        cursor_value = (
+            result.get("cursor") if result.get("hasNextPage") is True else None
         )
+        if result.get("hasNextPage") is True and (
+            not isinstance(cursor_value, str) or not cursor_value
+        ):
+            raise IntegrationError(
+                "invalid_pagination", "Linear omitted the next cursor."
+            )
+        return {
+            "items": [self._native_item(item).__dict__ for item in result["issues"]],
+            "nextCursor": cursor_value,
+        }
 
     def create_work_item(
         self, kind: str, title: str, description: str, parent_ref: str | None = None
     ) -> WorkItem:
+        if self._native() and self.bindings.get("create_work_item") == "save_issue":
+            scope = self._scope()
+            if parent_ref:
+                self.get_work_item(parent_ref)
+            labels = {
+                "epic": "Epic",
+                "feature": "Feature",
+                "user_story": "Story",
+                "task": "Task",
+                "bug": "Bug",
+            }
+            args = {
+                **scope,
+                "title": title,
+                "description": description,
+                "labels": [
+                    self.mappings.get("kinds", {}).get(kind, labels.get(kind, kind))
+                ],
+                **({"parentId": parent_ref} if parent_ref else {}),
+            }
+            return self._native_item(self._call("create_work_item", args))
         args = {
             "kind": self._provider_kind(kind),
             "title": title,
@@ -125,7 +280,30 @@ class LinearTrackerAdapter(TrackerAdapter):
             args["parentId"] = parent_ref
         return _work_item(self._call("create_work_item", args), self.mappings)
 
+    def update_work_item(self, ref: str, changes: dict[str, str]) -> WorkItem:
+        if not self._native() or self.bindings.get("update_work_item") != "save_issue":
+            return super().update_work_item(ref, changes)
+        self._scope()
+        self.get_work_item(ref)
+        if changes.get("parent"):
+            self.get_work_item(changes["parent"])
+        args = {
+            "id": ref,
+            **{key: changes[key] for key in ("title", "description") if key in changes},
+            **({"parentId": changes["parent"] or None} if "parent" in changes else {}),
+        }
+        return self._native_item(self._call("update_work_item", args))
+
     def transition_work_item(self, ref: str, state: str) -> WorkItem:
+        if self._native():
+            self._scope()
+            self.get_work_item(ref)
+            return self._native_item(
+                self._call(
+                    "transition_work_item",
+                    {"id": ref, "state": self._provider_state(state)},
+                )
+            )
         return _work_item(
             self._call(
                 "transition_work_item",
@@ -135,17 +313,50 @@ class LinearTrackerAdapter(TrackerAdapter):
         )
 
     def list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
-        artifacts = [
-            _artifact(item)
-            for item in _items(
-                self._call("list_artifacts", {"issueId": ref, "kind": kind})
+        if self._native():
+            self._scope()
+            self.get_work_item(ref)
+        result = self._call(
+            "list_artifacts",
+            {"issueId": ref, "limit": 100}
+            if self._native() and self.bindings.get("list_artifacts") == "list_comments"
+            else {"issueId": ref, "kind": kind},
+        )
+        if (
+            self._native()
+            and isinstance(result, dict)
+            and result.get("hasNextPage") is True
+        ):
+            raise IntegrationError(
+                "incomplete_results", "Linear comments must be read completely."
             )
-        ]
+        artifacts = [_artifact(item) for item in _complete_items(result)]
         return [item for item in artifacts if kind is None or item.kind == kind]
 
     def list_children(self, ref: str) -> list[WorkItem]:
+        if self._native():
+            self._scope()
+            self.get_work_item(ref)
+            result = self._call(
+                "list_children", {**self._scope(), "parentId": ref, "limit": 100}
+            )
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("issues"), list)
+                or result.get("hasNextPage") is True
+            ):
+                raise IntegrationError(
+                    "incomplete_results", "Linear children must be read completely."
+                )
+            items = [self._native_item(item) for item in result["issues"]]
+            if any(item.parent_id != ref for item in items):
+                raise IntegrationError(
+                    "source_scope_mismatch",
+                    "Linear returned a child of a different issue.",
+                )
+            return items
         result = self._call("list_children", {"parentId": ref, "parent": ref})
-        items = [item for item in _items(result) if isinstance(item, dict)]
+        items = [item for item in _complete_items(result) if isinstance(item, dict)]
         selected = [
             item
             for item in items
@@ -158,6 +369,9 @@ class LinearTrackerAdapter(TrackerAdapter):
     ) -> ArtifactRef:
         from .publish import publish_artifact_idempotent
 
+        if self._native():
+            self._scope()
+            self.get_work_item(ref)
         envelope = _encode_artifact_envelope(
             kind=kind, title=title, revision=revision, content=content
         )
@@ -166,7 +380,10 @@ class LinearTrackerAdapter(TrackerAdapter):
             create_fn=lambda: _artifact(
                 self._call(
                     "publish_artifact",
-                    {
+                    {"issueId": ref, "body": envelope}
+                    if self._native()
+                    and self.bindings.get("publish_artifact") == "save_comment"
+                    else {
                         "issueId": ref,
                         "kind": kind,
                         "title": title,
@@ -323,7 +540,9 @@ class AzureDevOpsTrackerAdapter(TrackerAdapter):
     def list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
         artifacts = [
             _artifact(item)
-            for item in _items(self._call("list_artifacts", {"id": ref, "kind": kind}))
+            for item in _complete_items(
+                self._call("list_artifacts", {"id": ref, "kind": kind})
+            )
         ]
         return [item for item in artifacts if kind is None or item.kind == kind]
 
@@ -337,7 +556,7 @@ class AzureDevOpsTrackerAdapter(TrackerAdapter):
                 "query": f"SELECT [System.Id] FROM WorkItems WHERE [System.Parent] = {parent_id}",
             },
         )
-        return [_work_item(item, self.mappings) for item in _items(result)]
+        return [_work_item(item, self.mappings) for item in _complete_items(result)]
 
     def publish_artifact(
         self, ref: str, kind: str, title: str, content: str, revision: str
@@ -673,6 +892,32 @@ def _items(value: Any) -> list[Any]:
             if isinstance(value.get(key), list):
                 return value[key]
     return []
+
+
+def _complete_items(value: Any) -> list[Any]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        page = value.get("pageInfo")
+        if (
+            value.get("nextCursor")
+            or value.get("hasMore")
+            or value.get("has_more")
+            or isinstance(page, dict)
+            and page.get("hasNextPage")
+        ):
+            raise IntegrationError(
+                "incomplete_results",
+                "Read the complete tracker listing before continuing.",
+            )
+        if any(
+            isinstance(value.get(key), list)
+            for key in ("items", "nodes", "value", "workItems", "artifacts", "threads")
+        ):
+            return _items(value)
+    raise IntegrationError(
+        "invalid_reply", "The tracker did not return a complete listing."
+    )
 
 
 def _page(value: Any, mappings: dict[str, Any]) -> dict[str, Any]:

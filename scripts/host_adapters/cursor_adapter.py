@@ -42,4 +42,12 @@ def format_cursor_decision(decision: PolicyDecision) -> dict[str, Any]:
             response["agent_message"] = decision.reason
             response["user_message"] = decision.reason
         return response
-    return {"permission": "allow"}
+    return (
+        {
+            "permission": "allow",
+            "agent_message": decision.reason,
+            "user_message": decision.reason,
+        }
+        if decision.reason
+        else {"permission": "allow"}
+    )

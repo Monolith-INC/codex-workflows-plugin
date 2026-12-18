@@ -81,7 +81,11 @@ def _preserve_project_config(dest: Path) -> dict[str, bytes]:
     """Preserve configuration and recovery evidence while replacing the runtime."""
     if not dest.is_dir():
         return {}
-    names = ("integrations.json", "integrations.json.last-good")
+    names = (
+        "integrations.json",
+        "integrations.json.last-good",
+        "selected-safeguards.generated.md",
+    )
     files = tuple(dest / name for name in names) + tuple(
         dest.glob("integrations.json.invalid-*")
     )
@@ -355,15 +359,28 @@ def configure_integrations(
     *,
     tracker: str,
     scm: str,
-    branch_template: str,
-    tracker_scope: str = "auto",
+    branch_template: str | None,
+    pr_title_template: str | None = None,
+    no_pr_title_convention: bool = False,
+    branch_mode: str | None = None,
+    pr_title_mode: str | None = None,
+    ticket_flow_enabled: bool | None = None,
+    scope_mode: str | None = None,
+    one_ticket_mode: str | None = None,
+    small_edit: dict | None = None,
+    share_associations: bool | None = None,
+    association_repository: str | None = None,
+    reset_local_format: bool = False,
+    tracker_scope: str | None = None,
     config_source: Path | None = None,
     discover: bool = True,
     confirm_mappings: dict | None = None,
     runtime_dir: Path | None = None,
     markdown_options: dict | None = None,
+    local_tracker_root: str | None = None,
 ) -> Path:
     """Write provider-neutral setup while keeping provider details adapter-owned."""
+    from scripts.integrations.branch_convention import valid_branch_template
     from scripts.integrations.discovery import (
         apply_discovery_to_config,
         discover_provider_capabilities,
@@ -374,13 +391,12 @@ def configure_integrations(
         payload = json.loads(config_source.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             raise ValueError("integration config must be a JSON object")
-        if (
-            payload.get("schemaVersion") != 1
-            or not isinstance(payload.get("branchTemplate"), str)
-            or "{key}" not in payload["branchTemplate"]
+        if payload.get("schemaVersion") != 1 or not valid_branch_template(
+            payload.get("branchTemplate")
         ):
             raise ValueError(
-                "integration config must declare schemaVersion 1 and branchTemplate containing {key}"
+                "integration config must declare schemaVersion 1 and a branchTemplate "
+                "that is empty or contains {key}"
             )
         if not isinstance(payload.get("tracker"), dict) or not payload["tracker"].get(
             "adapter"
@@ -391,15 +407,139 @@ def configure_integrations(
         ):
             raise ValueError("integration config scm.adapter is required")
     else:
-        if "{key}" not in branch_template:
-            raise ValueError("branch template must contain {key}")
-        tracker_config = _default_tracker_config(
-            tracker, tracker_scope, project_dest, runtime_dir
+        from scripts.integrations.config import config_path, load_config
+
+        previous_path = config_path(project_dest)
+        previous = (
+            load_config(project_dest)
+            if previous_path.is_file()
+            or previous_path.with_name(previous_path.name + ".last-good").is_file()
+            else None
         )
-        tracker_config["branchPattern"] = branch_template
+        previous_branch = (
+            previous.branch_template
+            if previous is not None
+            else "{category}/{key}-{slug}"
+        )
+        selected_branch = (
+            previous_branch if branch_template is None else branch_template
+        )
+        if not valid_branch_template(selected_branch):
+            raise ValueError("branch template must be empty or contain {key}")
+        tracker_config = _default_tracker_config(
+            tracker, tracker_scope or "auto", project_dest, runtime_dir
+        )
+        prior_tracker = (
+            previous.tracker
+            if previous is not None
+            and previous.tracker.get("adapter") == tracker
+            and (
+                not reset_local_format
+                or previous.tracker.get("storageFormat", "json") == "json"
+            )
+            else {}
+        )
+        tracker_config = {
+            **tracker_config,
+            **{
+                key: value
+                for key, value in prior_tracker.items()
+                if key != "projectRoot"
+            },
+        }
+        if (
+            tracker == "local_tracker"
+            and local_tracker_root is not None
+            and markdown_options is None
+        ):
+            selected_root = Path(local_tracker_root)
+            if (
+                selected_root.is_absolute()
+                or local_tracker_root in ("", ".")
+                or selected_root.as_posix() != local_tracker_root
+                or any(
+                    part in ("..", ".git", ".upf-tools", ".codex-workflows")
+                    for part in selected_root.parts
+                )
+                or any(char in local_tracker_root for char in "\n\r\\*?[]#! ")
+                or not (project_dest / selected_root)
+                .resolve()
+                .is_relative_to(project_dest.resolve())
+            ):
+                raise ValueError("local tracker root must be a project-relative path")
+            if (
+                prior_tracker
+                and prior_tracker.get("root", ".local-tracker") != local_tracker_root
+            ):
+                raise ValueError(
+                    "Existing local tracker root differs; reconcile it before changing scope."
+                )
+            if not prior_tracker:
+                tracker_config["root"] = local_tracker_root
+                tracker_config["connection"] = _local_tracker_connection(
+                    project_dest, runtime_dir, local_tracker_root
+                )
+        if tracker_scope is not None:
+            tracker_config["scope"] = tracker_scope
+        tracker_config["branchPattern"] = selected_branch
+        prior_policy = (
+            previous.tracker.get("ticketFlow", {})
+            if previous is not None and previous.tracker.get("adapter") == tracker
+            else {}
+        )
+        retained = {
+            key: value
+            for key, value in prior_policy.items()
+            if key != "prTitleTemplate" or pr_title_template != ""
+        }
+        title_choice = "" if no_pr_title_convention else pr_title_template or None
+        if (
+            prior_policy
+            or title_choice is not None
+            or branch_mode is not None
+            or pr_title_mode is not None
+            or ticket_flow_enabled is not None
+            or scope_mode is not None
+            or one_ticket_mode is not None
+            or small_edit is not None
+            or share_associations is not None
+            or association_repository is not None
+        ):
+            tracker_config["ticketFlow"] = {
+                **retained,
+                **(
+                    {"prTitleTemplate": title_choice}
+                    if title_choice is not None
+                    else {}
+                ),
+                **({"branchMode": branch_mode} if branch_mode is not None else {}),
+                **({"prTitleMode": pr_title_mode} if pr_title_mode is not None else {}),
+                **(
+                    {"enabled": ticket_flow_enabled}
+                    if ticket_flow_enabled is not None
+                    else {}
+                ),
+                **({"scopeMode": scope_mode} if scope_mode is not None else {}),
+                **(
+                    {"oneTicketMode": one_ticket_mode}
+                    if one_ticket_mode is not None
+                    else {}
+                ),
+                **({"smallEdit": small_edit} if small_edit is not None else {}),
+                **(
+                    {"shareAssociations": share_associations}
+                    if share_associations is not None
+                    else {}
+                ),
+                **(
+                    {"associationRepository": association_repository}
+                    if association_repository is not None
+                    else {}
+                ),
+            }
         payload = {
             "schemaVersion": 1,
-            "branchTemplate": branch_template,
+            "branchTemplate": selected_branch,
             "tracker": tracker_config,
             "scm": _default_scm_config(scm, project_dest),
         }
@@ -479,6 +619,13 @@ def configure_integrations(
         payload["tracker"] = tracker_cfg
 
     from scripts.integrations.config import write_config
+
+    if payload["tracker"].get("adapter") == "local_tracker":
+        from scripts.integrations.local_tracker import LocalTrackerStore
+
+        LocalTrackerStore(
+            {**payload["tracker"], "projectRoot": str(project_dest), "readOnly": True}
+        )
 
     path = write_config(project_dest, payload)
     if payload["tracker"].get("adapter") == "local_tracker":
@@ -565,9 +712,38 @@ def _with_local_tracker_transport(
         return payload
     tracker = dict(tracker)
     root = str(tracker.get("root") or ".local-tracker")
-    tracker.setdefault(
-        "connection", _local_tracker_connection(project_dest, runtime_dir, root)
-    )
+    previous = tracker.get("connection")
+    if previous is None:
+        tracker["connection"] = _local_tracker_connection(
+            project_dest, runtime_dir, root
+        )
+    elif tracker.get("storageFormat", "json") == "json" and _owned_json_connection(
+        previous, project_dest, root, tracker
+    ):
+        old_runtime = Path(previous["args"][0]).resolve().parents[2]
+        selected_runtime = (
+            runtime_dir
+            if runtime_dir is not None
+            and (
+                runtime_dir / "scripts" / "integrations" / "run_local_tracker.py"
+            ).is_file()
+            else old_runtime
+        )
+        tracker["connection"] = _local_tracker_connection(
+            project_dest, selected_runtime, root
+        )
+    if (
+        previous is None
+        or tracker.get("storageFormat", "json") == "json"
+        and _owned_json_connection(previous, project_dest, root, tracker)
+    ):
+        connection = dict(tracker["connection"])
+        args = list(connection["args"])
+        if tracker.get("lanes") is not None:
+            args.extend(("--lanes", json.dumps(tracker["lanes"], sort_keys=True)))
+        if tracker.get("artifactsLane") is not None:
+            args.extend(("--artifacts-lane", tracker["artifactsLane"]))
+        tracker["connection"] = {**connection, "args": args}
     tracker["bindings"] = {
         **_local_tracker_bindings(),
         **(tracker.get("bindings") or {}),
@@ -575,6 +751,65 @@ def _with_local_tracker_transport(
     result = dict(payload)
     result["tracker"] = tracker
     return result
+
+
+def _owned_json_connection(
+    connection: object, project_dest: Path, root: str, tracker: dict | None = None
+) -> bool:
+    """Recognize only an unmodified project-owned JSON tracker transport."""
+    if (
+        not isinstance(connection, dict)
+        or set(connection) != {"command", "args"}
+        or connection.get("command") != "python3"
+    ):
+        return False
+    args = connection.get("args")
+    if (
+        not isinstance(args, list)
+        or len(args) < 5
+        or not all(isinstance(value, str) for value in args)
+    ):
+        return False
+    script = Path(args[0]).resolve()
+    if (
+        script.name != "run_local_tracker.py"
+        or script.parent.name != "integrations"
+        or script.parent.parent.name != "scripts"
+    ):
+        return False
+    runtime = script.parents[2]
+    project = project_dest.resolve()
+    if not (
+        runtime.is_relative_to(project / ".upf-tools")
+        or runtime == project / ".codex-workflows"
+    ):
+        return False
+    base = _local_tracker_connection(project_dest, runtime, root)["args"]
+    extra = args[len(base) :]
+    return (
+        args[: len(base)] == base
+        and len(extra) % 2 == 0
+        and all(
+            extra[index] in ("--lanes", "--artifacts-lane")
+            for index in range(0, len(extra), 2)
+        )
+        and len(set(extra[::2])) == len(extra[::2])
+        and (not extra or tracker is None or _connection_options_match(extra, tracker))
+    )
+
+
+def _connection_options_match(extra: list[str], tracker: dict) -> bool:
+    options = dict(zip(extra[::2], extra[1::2], strict=True))
+    try:
+        return (
+            "--lanes" not in options
+            or json.loads(options["--lanes"]) == tracker.get("lanes")
+        ) and (
+            "--artifacts-lane" not in options
+            or options["--artifacts-lane"] == tracker.get("artifactsLane")
+        )
+    except (ValueError, TypeError):
+        return False
 
 
 def _local_tracker_connection(
@@ -600,11 +835,14 @@ def _local_tracker_bindings() -> dict[str, str]:
 
 
 def _initialize_local_tracker(project_dest: Path, tracker: dict) -> None:
+    from scripts.integrations.local_tracker import LocalTrackerStore
+
+    LocalTrackerStore({**tracker, "projectRoot": str(project_dest), "readOnly": True})
     root = project_dest / str(tracker.get("root") or ".local-tracker")
     root.mkdir(parents=True, exist_ok=True)
     for state in (
         *((tracker.get("lanes") or DEFAULT_MARKDOWN_LANES).values()),
-        "artifacts",
+        tracker.get("artifactsLane") or "artifacts",
     ):
         (root / state).mkdir(exist_ok=True)
     _set_local_tracker_ignore(
@@ -1176,12 +1414,64 @@ def main() -> int:
         "--scm", choices=("github", "azure_repos"), help="SCM adapter to configure."
     )
     parser.add_argument(
-        "--tracker-scope", default="auto", help="Tracker workspace/project/team scope."
+        "--tracker-scope", default=None, help="Tracker workspace/project/team scope."
+    )
+    branch_convention = parser.add_mutually_exclusive_group()
+    branch_convention.add_argument(
+        "--branch-template",
+        default=None,
+        help="Branch format containing {key}.",
+    )
+    branch_convention.add_argument(
+        "--no-branch-convention",
+        action="store_const",
+        const="",
+        dest="branch_template",
+        help="Use verified ticket associations without enforcing a branch naming format.",
+    )
+    title_convention = parser.add_mutually_exclusive_group()
+    title_convention.add_argument(
+        "--pr-title-template",
+        default=None,
+        help="Pull request title format containing {key} and {title}.",
+    )
+    title_convention.add_argument(
+        "--no-pr-title-convention",
+        action="store_true",
+        help="Disable the pull request title naming convention.",
+    )
+    parser.add_argument("--branch-mode", choices=("block", "warn"), default=None)
+    parser.add_argument("--pr-title-mode", choices=("block", "warn"), default=None)
+    parser.add_argument(
+        "--enable-ticket-flow",
+        action="store_true",
+        default=None,
+        help="Enable ticket-flow branch and pull request safeguards.",
     )
     parser.add_argument(
-        "--branch-template",
-        default="{category}/{key}-{slug}",
-        help="Branch format containing {key}.",
+        "--disable-ticket-flow",
+        action="store_false",
+        dest="enable_ticket_flow",
+        help="Disable ticket-flow branch and pull request safeguards.",
+    )
+    parser.add_argument("--scope-mode", choices=("block", "warn"), default=None)
+    parser.add_argument("--one-ticket-mode", choices=("block", "warn"), default=None)
+    sharing = parser.add_mutually_exclusive_group()
+    sharing.add_argument(
+        "--share-associations",
+        dest="share_associations",
+        action="store_true",
+        default=None,
+    )
+    sharing.add_argument(
+        "--local-associations", dest="share_associations", action="store_false"
+    )
+    parser.add_argument("--association-repository", default=None)
+    parser.add_argument(
+        "--small-edit-policy",
+        type=json.loads,
+        default=None,
+        help="JSON small-edit policy.",
     )
     parser.add_argument(
         "--integration-config", type=Path, help="Validated integration JSON to install."
@@ -1367,6 +1657,24 @@ def main() -> int:
                     tracker=args.tracker or "linear",
                     scm=args.scm or "github",
                     branch_template=args.branch_template,
+                    pr_title_template=args.pr_title_template,
+                    no_pr_title_convention=args.no_pr_title_convention,
+                    branch_mode=args.branch_mode,
+                    pr_title_mode=args.pr_title_mode,
+                    ticket_flow_enabled=args.enable_ticket_flow,
+                    scope_mode=args.scope_mode,
+                    one_ticket_mode=args.one_ticket_mode,
+                    small_edit=args.small_edit_policy,
+                    share_associations=args.share_associations,
+                    association_repository=args.association_repository,
+                    reset_local_format=(
+                        any(
+                            arg == "--local-tracker-format"
+                            or arg.startswith("--local-tracker-format=")
+                            for arg in sys.argv
+                        )
+                        and args.local_tracker_format == "json"
+                    ),
                     tracker_scope=args.tracker_scope,
                     config_source=args.integration_config,
                     discover=not args.skip_discovery,
@@ -1384,15 +1692,50 @@ def main() -> int:
                     tracker=args.tracker,
                     scm=args.scm,
                     branch_template=args.branch_template,
+                    pr_title_template=args.pr_title_template,
+                    no_pr_title_convention=args.no_pr_title_convention,
+                    branch_mode=args.branch_mode,
+                    pr_title_mode=args.pr_title_mode,
+                    ticket_flow_enabled=args.enable_ticket_flow,
+                    scope_mode=args.scope_mode,
+                    one_ticket_mode=args.one_ticket_mode,
+                    small_edit=args.small_edit_policy,
+                    share_associations=args.share_associations,
+                    association_repository=args.association_repository,
+                    reset_local_format=(
+                        any(
+                            arg == "--local-tracker-format"
+                            or arg.startswith("--local-tracker-format=")
+                            for arg in sys.argv
+                        )
+                        and args.local_tracker_format == "json"
+                    ),
                     tracker_scope=args.tracker_scope,
                     discover=not args.skip_discovery,
                     runtime_dir=install_dir,
                     markdown_options=markdown_options,
+                    local_tracker_root=(
+                        args.local_tracker_root
+                        if any(
+                            arg == "--local-tracker-root"
+                            or arg.startswith("--local-tracker-root=")
+                            for arg in sys.argv
+                        )
+                        else None
+                    ),
                 )
             if args.tracker == "local_tracker":
                 payload = json.loads(config_path.read_text(encoding="utf-8"))
                 tracker = dict(payload["tracker"])
-                tracker["storagePolicy"] = args.local_tracker_storage
+                if (
+                    any(
+                        arg == "--local-tracker-storage"
+                        or arg.startswith("--local-tracker-storage=")
+                        for arg in sys.argv
+                    )
+                    or "storagePolicy" not in tracker
+                ):
+                    tracker["storagePolicy"] = args.local_tracker_storage
                 payload["tracker"] = tracker
                 config_path.write_text(
                     json.dumps(payload, indent=2, sort_keys=True) + "\n",

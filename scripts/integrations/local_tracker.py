@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,8 +16,8 @@ from typing import Any
 from .adapters import (
     TrackerAdapter,
     _artifact,
+    _complete_items,
     _encode_artifact_envelope,
-    _items,
     _page,
     _parse_artifact_envelope,
     _work_item,
@@ -31,12 +32,16 @@ from .contracts import (
     WorkItem,
     WorkItemKind,
 )
+from .local_identity import numeric_alias
 from .markdown_tracker import completion_verified, read_record, shape, split_frontmatter
 
 LOCAL_TRACKER_BINDINGS = {
+    "checkpoint_scope": "checkpoint_scope",
     "get_work_item": "get_work_item",
     "search_work_items": "search_work_items",
     "create_work_item": "create_work_item",
+    "update_work_item": "update_work_item",
+    "find_create_request": "find_create_request",
     "list_children": "list_children",
     "transition_work_item": "transition_work_item",
     "publish_artifact": "publish_artifact",
@@ -74,7 +79,26 @@ LOCAL_TRACKER_TOOLS = [
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "parentRef": {"type": "string"},
+                "requestKey": {"type": "string"},
             },
+        },
+    },
+    {
+        "name": "update_work_item",
+        "description": "Update a local JSON item.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "changes"],
+            "properties": {"ref": {"type": "string"}, "changes": {"type": "object"}},
+        },
+    },
+    {
+        "name": "find_create_request",
+        "description": "Read an existing keyed creation.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["requestKey"],
+            "properties": {"requestKey": {"type": "string"}},
         },
     },
     {
@@ -163,11 +187,26 @@ class LocalTrackerAdapter(TrackerAdapter):
         title: str,
         description: str,
         parent_ref: str | None = None,
+        request_key: str | None = None,
     ) -> WorkItem:
         args = {"kind": kind, "title": title, "description": description}
         if parent_ref:
             args["parentRef"] = parent_ref
+        if request_key is not None:
+            args["requestKey"] = request_key
         return _work_item(self._call("create_work_item", args), self.mappings)
+
+    def update_work_item(self, ref: str, changes: dict[str, Any]) -> WorkItem:
+        return _work_item(
+            self._call("update_work_item", {"ref": ref, "changes": changes}),
+            self.mappings,
+        )
+
+    def find_create_request(self, request_key: str) -> WorkItem:
+        return _work_item(
+            self._call("find_create_request", {"requestKey": request_key}),
+            self.mappings,
+        )
 
     def transition_work_item(self, ref: str, state: str) -> WorkItem:
         return _work_item(
@@ -177,7 +216,7 @@ class LocalTrackerAdapter(TrackerAdapter):
 
     def list_children(self, ref: str) -> list[WorkItem]:
         result = self._call("list_children", {"ref": ref})
-        return [_work_item(item, self.mappings) for item in _items(result)]
+        return [_work_item(item, self.mappings) for item in _complete_items(result)]
 
     def publish_artifact(
         self,
@@ -217,7 +256,7 @@ class LocalTrackerAdapter(TrackerAdapter):
 
     def list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
         result = self._call("list_artifacts", {"ref": ref, "kind": kind})
-        return [_artifact(item) for item in _items(result)]
+        return [_artifact(item) for item in _complete_items(result)]
 
     def link_development_artifact(
         self,
@@ -240,13 +279,29 @@ def _board_lock(root: Path):
 def _locked_mutation(method):
     @wraps(method)
     def invoke(self, *args, **kwargs):
-        if self.storage_format == "markdown":
+        with _board_lock(self.root):
+            recover(self.root, self.journal)
+            return method(self, *args, **kwargs)
+
+    return invoke
+
+
+def _locked_read(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        if self.storage_format == "json":
             with _board_lock(self.root):
                 recover(self.root, self.journal)
                 return method(self, *args, **kwargs)
         return method(self, *args, **kwargs)
 
     return invoke
+
+
+def _artifact_filename(kind: str, title: str, revision: str) -> str:
+    safe_kind = re.sub(r"[^A-Za-z0-9._-]+", "-", kind).strip("-") or "artifact"
+    safe_title = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-") or "artifact"
+    return f"{safe_kind}--{safe_title}--r{revision}.md"
 
 
 def _publish_markdown(
@@ -305,6 +360,7 @@ class LocalTrackerStore:
                 "invalid_config", "local tracker root must be inside the project."
             ) from exc
         self.root = root
+        self.project_root = project_root
         self.storage_format = config.get("storageFormat", "json")
         if self.storage_format not in ("json", "markdown"):
             raise IntegrationError(
@@ -318,7 +374,7 @@ class LocalTrackerStore:
         self.lanes = config.get("lanes") or {
             state.value: state.value for state in LogicalState
         }
-        if self.storage_format == "markdown" and (
+        if (
             not isinstance(self.lanes, dict)
             or set(self.lanes) != {state.value for state in LogicalState}
             or any(
@@ -334,29 +390,312 @@ class LocalTrackerStore:
                 "invalid_board_lanes",
                 "Choose a distinct simple directory name for each logical state.",
             )
-        self.journal = root / ".markdown-board-pending.json"
+        self.journal = root / (
+            ".markdown-board-pending.json"
+            if self.storage_format == "markdown"
+            else ".json-board-pending.json"
+        )
         self.sequence = root / ".markdown-board-sequence"
         self.version = root / ".markdown-board-version"
-        self.artifacts_root = root / "artifacts"
+        artifacts_lane = config.get("artifactsLane", "artifacts")
+        if (
+            not isinstance(artifacts_lane, str)
+            or not artifacts_lane
+            or Path(artifacts_lane).name != artifacts_lane
+            or artifacts_lane in (".", "..")
+            or artifacts_lane.casefold()
+            in {name.casefold() for name in self.lanes.values()}
+        ):
+            raise IntegrationError(
+                "invalid_board_lanes",
+                "Choose a distinct simple artifacts directory name.",
+            )
+        self.artifacts_root = root / artifacts_lane
         if not config.get("readOnly"):
             self._ensure_layout()
 
+    def checkpoint_scope(self):
+        if self.storage_format != "json":
+            raise IntegrationError(
+                "unsupported_capability", "Atomic delivery requires JSON storage."
+            )
+        identity = {
+            "project": str(self.project_root),
+            "root": str(self.root),
+            "lanes": self.lanes,
+            "artifacts": str(self.artifacts_root),
+            "format": self.storage_format,
+        }
+        digest = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return {
+            "adapter": "local",
+            "destination": self.root.as_uri(),
+            "scope": digest,
+            "receipt": {"kind": "local", "label": "Delivery"},
+        }
+
+    @_locked_mutation
+    def commit_delivery(self, request):
+        from .story_delivery import validate_local_delivery
+
+        scope = self.checkpoint_scope()
+        path, record = self._find_record(request["ref"])
+        story = self._work_item(record)
+        children = tuple(
+            self._work_item(child)
+            for _, child in self._records()
+            if str(child.get("parentId") or "") == story.id
+        )
+        artifacts = tuple(self._list_artifacts(story.id))
+        validate_local_delivery(request, scope, story, children, artifacts)
+        checkpoint = request["checkpoint"]
+        key = str(record["key"])
+        revision = checkpoint["revision"]
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-]+", key)
+            or not isinstance(revision, str)
+            or not re.fullmatch(r"[A-Za-z0-9._:-]+", revision)
+            or revision in (".", "..")
+        ):
+            raise IntegrationError("unsafe_path", "Invalid delivery receipt identity.")
+        target = self.root / self.lanes[LogicalState.DONE.value] / path.name
+        receipt = (
+            self.artifacts_root
+            / key
+            / _artifact_filename(checkpoint["kind"], checkpoint["title"], revision)
+        )
+        from .board_files import confined
+
+        confined(self.root, target.relative_to(self.root).as_posix())
+        confined(self.root, receipt.relative_to(self.root).as_posix())
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        before = path.read_text(encoding="utf-8")
+        updated = {
+            **record,
+            "state": "done",
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        content = json.dumps(updated, indent=2, sort_keys=True) + "\n"
+        envelope = _encode_artifact_envelope(**checkpoint)
+        if receipt.exists() or (target != path and target.exists()):
+            raise IntegrationError(
+                "board_write_conflict", "Delivery destination already exists."
+            )
+        move = (
+            (
+                FileEdit(target.relative_to(self.root).as_posix(), None, content),
+                FileEdit(path.relative_to(self.root).as_posix(), before, None),
+            )
+            if target != path
+            else (FileEdit(path.relative_to(self.root).as_posix(), before, content),)
+        )
+        commit_edits(
+            self.root,
+            self.journal,
+            (
+                FileEdit(receipt.relative_to(self.root).as_posix(), None, envelope),
+                *move,
+            ),
+        )
+        return {"id": story.id, "receiptRevision": revision}
+
+    def _done_receipt_path(self, original_id, operation_id):
+        from .board_files import confined
+
+        if not all(
+            isinstance(value, str) and value.strip() and len(value) <= 512
+            for value in (original_id, operation_id)
+        ):
+            raise IntegrationError(
+                "invalid_arguments", "Supply an item and stable operation ID."
+            )
+        identity = json.dumps(
+            [original_id, operation_id], separators=(",", ":"), ensure_ascii=False
+        )
+        name = hashlib.sha256(identity.encode()).hexdigest() + ".json"
+        return confined(self.root, f".done-actions/{name}")
+
+    def _read_done_action(self, original_id, operation_id):
+        path = self._done_receipt_path(original_id, operation_id)
+        raw = read_text(path)
+        if raw is None:
+            return None
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise IntegrationError(
+                "local_storage_error", "Invalid correction receipt."
+            ) from exc
+        if (
+            not isinstance(value, dict)
+            or not isinstance(value.get("request"), dict)
+            or not isinstance(value.get("result"), dict)
+        ):
+            raise IntegrationError("local_storage_error", "Invalid correction receipt.")
+        if (
+            value["request"].get("originalId") != original_id
+            or value["request"].get("operationId") != operation_id
+        ):
+            raise IntegrationError(
+                "local_storage_error", "Correction receipt identity mismatch."
+            )
+        return value
+
+    @_locked_read
+    def read_done_action(self, original_id, operation_id):
+        self.checkpoint_scope()
+        return self._read_done_action(original_id, operation_id)
+
+    @_locked_mutation
+    def commit_done_action(self, request):
+        from .board_files import confined
+        from .done_action import snapshot_digest
+
+        scope = self.checkpoint_scope()
+        if not isinstance(request, dict):
+            raise IntegrationError("invalid_arguments", "Supply the approved action.")
+        original_id, operation_id = (
+            request.get("originalId"),
+            request.get("operationId"),
+        )
+        receipt_path = self._done_receipt_path(original_id, operation_id)
+        if (
+            request.get("expectedScope") != scope["scope"]
+            or request.get("expectedDestination") != scope["destination"]
+        ):
+            raise IntegrationError("scope_changed", "The tracker destination changed.")
+        existing = self._read_done_action(original_id, operation_id)
+        if existing is not None:
+            if existing["request"] != request:
+                raise IntegrationError(
+                    "operation_conflict",
+                    "The operation ID is bound to different input.",
+                )
+            return existing["result"]
+        action, reason = request.get("action"), request.get("reason")
+        if (
+            action not in ("correct", "recur")
+            or not isinstance(reason, str)
+            or not reason.strip()
+        ):
+            raise IntegrationError(
+                "invalid_arguments", "Choose an action and give a reason."
+            )
+        path, record = self._find_record(original_id)
+        before = path.read_text(encoding="utf-8")
+        try:
+            observed = json.loads(before)
+        except json.JSONDecodeError as exc:
+            raise IntegrationError(
+                "board_write_conflict", "The item changed; retry."
+            ) from exc
+        if observed != record:
+            raise IntegrationError("board_write_conflict", "The item changed; retry.")
+        story = self._work_item(record)
+        if story.id != original_id or story.state != LogicalState.DONE:
+            raise IntegrationError(
+                "delivery_changed", "The selected item is not the exact Done item."
+            )
+        if request.get("snapshotDigest") != snapshot_digest(
+            story, tuple(self._list_artifacts(story.id))
+        ):
+            raise IntegrationError(
+                "delivery_changed", "The item or its evidence changed."
+            )
+        now = datetime.now(timezone.utc).isoformat()
+        if action == "correct":
+            target = self.root / self.lanes[LogicalState.IN_PROGRESS.value] / path.name
+            history = record.get("doneCorrections", [])
+            if not isinstance(history, list):
+                raise IntegrationError(
+                    "local_storage_error", "Invalid correction history."
+                )
+            updated = {
+                **record,
+                "state": "in_progress",
+                "updatedAt": now,
+                "doneCorrections": [
+                    *history,
+                    {
+                        "operationId": operation_id,
+                        "reason": reason,
+                        "receipt": receipt_path.relative_to(self.root).as_posix(),
+                    },
+                ],
+            }
+            item_id = story.id
+        else:
+            title, description = request.get("title"), request.get("description")
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or not isinstance(description, str)
+            ):
+                raise IntegrationError(
+                    "invalid_arguments", "Supply the recurrence title and description."
+                )
+            item_id = self._next_key(story.kind)
+            target = (
+                self.root / self.lanes[LogicalState.BACKLOG.value] / f"{item_id}.json"
+            )
+            updated = {
+                "id": item_id,
+                "key": item_id,
+                "title": title,
+                "kind": story.kind.value,
+                "state": "backlog",
+                "description": description,
+                "parentId": story.parent_id,
+                "createdAt": now,
+                "updatedAt": now,
+                "links": [{"type": "recurrence_of", "workItemId": story.id}],
+            }
+        confined(self.root, target.relative_to(self.root).as_posix())
+        if target.exists():
+            raise IntegrationError(
+                "board_write_conflict", "The target item already exists."
+            )
+        receipt_path.parent.mkdir(parents=True, exist_ok=True)
+        result = {
+            "originalId": original_id,
+            "operationId": operation_id,
+            "action": action,
+            "itemId": item_id,
+        }
+        receipt = (
+            json.dumps({"request": request, "result": result}, sort_keys=True, indent=2)
+            + "\n"
+        )
+        content = json.dumps(updated, sort_keys=True, indent=2) + "\n"
+        edits = (
+            FileEdit(receipt_path.relative_to(self.root).as_posix(), None, receipt),
+            FileEdit(target.relative_to(self.root).as_posix(), None, content),
+        )
+        if action == "correct":
+            edits = (
+                *edits,
+                FileEdit(
+                    path.relative_to(self.root).as_posix(),
+                    before,
+                    None,
+                ),
+            )
+        commit_edits(self.root, self.journal, edits)
+        return result
+
     def _ensure_layout(self) -> None:
         for state in LogicalState:
-            (
-                self.root
-                / (
-                    self.lanes[state.value]
-                    if self.storage_format == "markdown"
-                    else state.value
-                )
-            ).mkdir(parents=True, exist_ok=True)
+            (self.root / self.lanes[state.value]).mkdir(parents=True, exist_ok=True)
         self.artifacts_root.mkdir(parents=True, exist_ok=True)
 
+    @_locked_read
     def get_work_item(self, ref: str) -> WorkItem:
         _path, record = self._find_record(ref)
         return self._work_item(record)
 
+    @_locked_read
     def search_work_items(
         self, query: str, cursor: str | None = None
     ) -> dict[str, Any]:
@@ -384,7 +723,16 @@ class LocalTrackerStore:
         title: str,
         description: str,
         parent_ref: str | None = None,
+        request_key: str | None = None,
     ) -> WorkItem:
+        if request_key is not None and (
+            self.storage_format != "json"
+            or not re.fullmatch(r"[a-f0-9]{64}", request_key)
+        ):
+            raise IntegrationError(
+                "create_request_conflict",
+                "A valid JSON tracker create key is required.",
+            )
         try:
             work_kind = WorkItemKind(kind)
         except ValueError as exc:
@@ -409,6 +757,39 @@ class LocalTrackerStore:
                     f"{parent_kind.value} work items cannot contain {work_kind.value} work items.",
                 )
             parent_id = str(parent["id"])
+        creation_digest = hashlib.sha256(
+            json.dumps(
+                [kind, title, description, parent_id or ""],
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        if request_key is not None:
+            matches = [
+                record
+                for _, record in self._records()
+                if isinstance(record.get("creation"), dict)
+                and record["creation"].get("key") == request_key
+            ]
+            if matches:
+                if (
+                    len(matches) != 1
+                    or matches[0].get("creation", {}).get("digest") != creation_digest
+                    or any(
+                        matches[0].get(k) != v
+                        for k, v in {
+                            "kind": kind,
+                            "title": title,
+                            "description": description,
+                            "parentId": parent_id,
+                        }.items()
+                    )
+                ):
+                    raise IntegrationError(
+                        "create_request_conflict",
+                        "The create key conflicts with an existing item.",
+                    )
+                return self._work_item(matches[0])
         key = self._next_key(work_kind)
         now = datetime.now(timezone.utc).isoformat()
         record = {
@@ -423,13 +804,14 @@ class LocalTrackerStore:
             "updatedAt": now,
             "links": [],
         }
+        if request_key is not None:
+            record = {
+                **record,
+                "creation": {"key": request_key, "digest": creation_digest},
+            }
         path = (
             self.root
-            / (
-                self.lanes[LogicalState.BACKLOG.value]
-                if self.storage_format == "markdown"
-                else LogicalState.BACKLOG.value
-            )
+            / self.lanes[LogicalState.BACKLOG.value]
             / f"{key}.{'md' if self.storage_format == 'markdown' else 'json'}"
         )
         if path.suffix == ".md":
@@ -454,6 +836,73 @@ class LocalTrackerStore:
             self._write_record(path, record)
         return self._work_item(record)
 
+    @_locked_read
+    def find_create_request(self, request_key: str) -> WorkItem:
+        if self.storage_format != "json" or not re.fullmatch(
+            r"[a-f0-9]{64}", request_key
+        ):
+            raise IntegrationError(
+                "create_request_conflict",
+                "A valid JSON tracker create key is required.",
+            )
+        matches = [
+            record
+            for _, record in self._records()
+            if isinstance(record.get("creation"), dict)
+            and record["creation"].get("key") == request_key
+        ]
+        if not matches:
+            raise IntegrationError(
+                "work_item_not_found", "No item has the requested create key."
+            )
+        if len(matches) != 1:
+            raise IntegrationError(
+                "create_request_conflict", "The create key is ambiguous."
+            )
+        return self._work_item(matches[0])
+
+    @_locked_mutation
+    def update_work_item(self, ref: str, changes: dict[str, Any]) -> WorkItem:
+        if self.storage_format != "json":
+            raise IntegrationError(
+                "unsupported_capability", "Updates require JSON storage."
+            )
+        if (
+            not isinstance(changes, dict)
+            or not changes
+            or set(changes) - {"title", "description", "parent"}
+            or any(not isinstance(value, str) for value in changes.values())
+            or ("title" in changes and not changes["title"].strip())
+        ):
+            raise IntegrationError(
+                "invalid_work_item",
+                "Supply valid title, description, or parent changes.",
+            )
+        path, record = self._find_record(ref)
+        parent_id = record.get("parentId")
+        if "parent" in changes:
+            parent_id = None
+            if changes["parent"]:
+                _, parent = self._find_record(changes["parent"])
+                if (
+                    parent["id"] == record["id"]
+                    or WorkItemKind(record["kind"])
+                    not in WORK_ITEM_ROLES[WorkItemKind(parent["kind"])].child_kinds
+                ):
+                    raise IntegrationError(
+                        "invalid_hierarchy",
+                        "The selected parent cannot contain this item.",
+                    )
+                parent_id = parent["id"]
+        updated = {
+            **record,
+            **{k: v for k, v in changes.items() if k != "parent"},
+            "parentId": parent_id,
+            "updatedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        self._write_record(path, updated)
+        return self._work_item(updated)
+
     @_locked_mutation
     def transition_work_item(self, ref: str, state: str) -> WorkItem:
         try:
@@ -471,15 +920,7 @@ class LocalTrackerStore:
             "state": target_state.value,
             "updatedAt": datetime.now(timezone.utc).isoformat(),
         }
-        target = (
-            self.root
-            / (
-                self.lanes[target_state.value]
-                if path.suffix == ".md"
-                else target_state.value
-            )
-            / path.name
-        )
+        target = self.root / self.lanes[target_state.value] / path.name
         if path.suffix == ".md":
             before = path.read_text(encoding="utf-8")
             if {
@@ -521,6 +962,7 @@ class LocalTrackerStore:
                 path.replace(target)
         return self._work_item(record)
 
+    @_locked_read
     def list_children(self, ref: str) -> list[WorkItem]:
         _path, parent = self._find_record(ref)
         return [
@@ -542,7 +984,7 @@ class LocalTrackerStore:
         existing = next(
             (
                 artifact
-                for artifact in self.list_artifacts(str(record["id"]), kind)
+                for artifact in self._list_artifacts(str(record["id"]), kind)
                 if artifact.title == title and artifact.revision == revision
             ),
             None,
@@ -558,9 +1000,7 @@ class LocalTrackerStore:
                 "reused",
                 0,
             )
-        safe_title = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip("-") or "artifact"
-        safe_kind = re.sub(r"[^A-Za-z0-9._-]+", "-", kind).strip("-") or "artifact"
-        filename = f"{safe_kind}--{safe_title}--r{revision}.md"
+        filename = _artifact_filename(kind, title, revision)
         path = self.artifacts_root / str(record["key"]) / filename
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
@@ -578,7 +1018,11 @@ class LocalTrackerStore:
             attempts=1,
         )
 
+    @_locked_read
     def list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
+        return self._list_artifacts(ref, kind)
+
+    def _list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
         _path, record = self._find_record(ref)
         directory = self.artifacts_root / str(record["key"])
         if not directory.is_dir():
@@ -632,15 +1076,24 @@ class LocalTrackerStore:
     def _records(self) -> list[tuple[Path, dict[str, Any]]]:
         records: list[tuple[Path, dict[str, Any]]] = []
         for state in LogicalState:
-            directories = {self.root / state.value}
+            directories = {self.root / self.lanes[state.value]}
             if self.storage_format == "markdown":
-                directories.add(self.root / self.lanes[state.value])
+                directories.add(self.root / state.value)
             for path in (
                 path
                 for directory in sorted(directories)
                 if directory.is_dir()
                 for path in directory.iterdir()
-                if (path.suffix == ".json" and directory == self.root / state.value)
+                if (
+                    path.suffix == ".json"
+                    and directory
+                    == self.root
+                    / (
+                        state.value
+                        if self.storage_format == "markdown"
+                        else self.lanes[state.value]
+                    )
+                )
                 or (
                     self.storage_format == "markdown"
                     and path.suffix == ".md"
@@ -692,6 +1145,12 @@ class LocalTrackerStore:
             for path, record in self._records()
             if normalized in {str(record.get("id")), str(record.get("key"))}
         ]
+        if not matches and normalized.isdecimal():
+            matches = [
+                (path, record)
+                for path, record in self._records()
+                if numeric_alias(normalized, str(record.get("key", "")))
+            ]
         if len(matches) > 1:
             raise IntegrationError(
                 "duplicate_board_id",

@@ -41,10 +41,20 @@ def parse_claude_payload(
 
 
 def format_claude_decision(decision: PolicyDecision) -> dict[str, Any]:
-    hook_output = {
-        "hookEventName": "PreToolUse",
-        "permissionDecision": "deny" if decision.is_denied() else "allow",
-    }
-    if decision.is_denied() and decision.reason:
-        hook_output["permissionDecisionReason"] = decision.reason
-    return {"hookSpecificOutput": hook_output}
+    return (
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                **(
+                    {
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": decision.reason,
+                    }
+                    if decision.is_denied()
+                    else {"additionalContext": decision.reason}
+                ),
+            }
+        }
+        if decision.is_denied() or decision.reason
+        else {}
+    )

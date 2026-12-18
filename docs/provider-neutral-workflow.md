@@ -12,6 +12,33 @@ Agent-host details are a different boundary: host hook payload parsing and
 decision formatting live under `scripts/host_adapters/`, while tracker and SCM
 provider behavior lives under `scripts/integrations/`.
 
+## Gateway and adapter ownership
+
+```text
+Host or client → Codex Workflows gateway → selected tracker adapter
+                                          ├─ Local tracker
+                                          ├─ Linear
+                                          └─ Azure DevOps Boards
+                      └→ selected SCM adapter → GitHub or Azure Repos
+```
+
+The gateway exposes logical work-item and artifact operations through configured
+bindings. The selected adapter maps identities, states, payloads and failures
+for its provider. The local tracker also uses an adapter. Tracker and SCM are
+selected independently; a tracker adapter does not choose the SCM.
+
+Local JSON is the default and uses the configured root and state folders; the
+local provider owns its file locking and scoped writes. Markdown storage is an
+explicit selection with additional toolkit requirements. Linear's native
+create and update path requires a compatible connector, configured mappings,
+and explicit `team` and `project` values in the supplied
+`--integration-config` JSON. Default Linear bootstrap alone does not set these
+values. Supported operations depend on the selected bindings; native Ready,
+Start and verified Done are not implied by this setup. Azure Boards uses its
+configured organization and project with scoped, revision-checked operations
+where available; generic unguarded Azure writes are intentionally refused on
+that path. Confirm each installed provider's actual capabilities before use.
+
 ## Bootstrap checkpoint
 
 1. Select tracker: Linear, Azure DevOps Boards, or local tracker.
@@ -71,6 +98,69 @@ The bootstrap result must answer these questions for later hooks and skills:
 - Which provider kinds map to Epic, Feature, User Story, Task, and Bug?
 - Which branch template contains the single required `{key}` placeholder?
 - Is tracker enforcement currently `enforced` or `skipped`?
+
+## Project safeguard choices
+
+Setup can enable ticket-flow safeguards, select the pull-request title pattern,
+and choose whether an out-of-scope change blocks or warns. The default is to
+block. `.codex-workflows/selected-safeguards.generated.md` records these
+choices from `integrations.json`; setup preserves a manually edited record and
+asks for reconciliation instead of overwriting it.
+
+Setup also chooses whether unfinished ticket work blocks or warns before a
+different ticket starts. `tracker.ticketFlow.oneTicketMode` defaults to `block`.
+In `warn` mode, the workflow retains each ticket and pause checkpoint in local
+Git configuration and restores the matching record on resume. A dirty checkout
+still blocks a branch switch so that uncommitted changes are preserved.
+
+Projects may explicitly allow a small unticketed edit by adding this object to
+`tracker.ticketFlow` in their integration configuration:
+
+```json
+"smallEdit": { "mode": "allow", "maxBytes": 4096, "paths": ["docs"] }
+```
+
+The exception applies to one update patch within the named project-relative
+paths, bounded by the configured byte limit. The checkout must be clean, with
+no registered active ticket and no configured harness session. Other edits use the ordinary
+ticket safeguards. Set `mode` to `block` to disable the exception.
+
+An optional `receiptVerifier` in `tracker.ticketFlow` connects finish to a
+trusted verifier. It specifies an absolute `command`, its `args`, the saved
+`associationTracker` and `associationScope`, and the verifier's `provider` and
+`scope`. The verifier must return the selected ID and exact verified receipt.
+Without this option, finish checks the configured tracker state but does not
+assert that an external delivery receipt was verified. The receipt must match
+the selected ticket, reviewed branch tip and landed merge.
+
+Projects may also configure `completionCommand` with an absolute `command` and
+`args` that invoke their existing delivery closeout. It requires `receiptVerifier`.
+After PR closeout, run `ticket-flow.py finish --done TICKET --delivery-input FILE
+--approve-digest DIGEST` with the exact input and previously approved digest.
+The workflow checks the selected tracker association, ticket state, branch tip
+and merge before calling the command. It reads back the same ticket and receipt
+before finishing. If the command response is lost, it reads back before reporting
+an uncertain outcome; it does not automatically repeat a write. When the
+completion command is absent, use the project's existing closeout and then run
+`finish --done TICKET`.
+
+GitHub delivery previews require the exact merged PR from ticket closeout.
+A project that uses a local fixture can set `scm.deliveryFixtureRef` to its
+exact ref under `refs/upf-fixture-delivery/`. For that ref, omit `pullRequest`
+and use the configured tracker's fixture verifier.
+
+For a reviewed combined delivery, record the exact source and delivery PRs and
+revisions with `record-combined` before running `closeout` for the delivery PR.
+The source patch must still apply in reverse to the reviewed delivery, landed
+merge, and current source branch. This conservative comparison blocks a
+reverted or materially changed patch and requires reconciliation when the
+change has been rewritten. Finish repeats the comparison before clearing the
+ticket.
+
+For the local tracker, a numeric branch key may resolve to a work-item key with
+the same numeric suffix when that suffix is unique across the local board. The
+workflow records the full canonical work-item ID. If multiple items share the
+number, resolution stops and the full work-item key is required.
 
 ## Tracking pause
 

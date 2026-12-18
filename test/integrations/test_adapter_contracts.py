@@ -76,6 +76,21 @@ def _linear_config(client: FakeClient) -> dict[str, Any]:
 
 
 class AdapterContractTests(unittest.TestCase):
+    def test_disabled_branch_convention_has_no_legacy_fallback(self):
+        legacy = {
+            "branch_template": "{category}/{key}-{slug}",
+            "connection": {"command": "true", "args": []},
+        }
+        branch = "feature/WORK-1-example"
+        self.assertEqual(
+            LinearTrackerAdapter(legacy).resolve_branch_key(branch), "WORK-1"
+        )
+        self.assertIsNone(
+            LinearTrackerAdapter({**legacy, "branchPattern": ""}).resolve_branch_key(
+                branch
+            )
+        )
+
     def test_local_tracker_persists_hierarchy_transitions_and_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

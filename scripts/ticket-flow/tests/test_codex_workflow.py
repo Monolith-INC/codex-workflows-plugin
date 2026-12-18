@@ -2,11 +2,13 @@
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SPEC = importlib.util.spec_from_file_location(
@@ -72,6 +74,31 @@ class WorkflowTests(unittest.TestCase):
             0,
             WORKFLOW.run(self.project, "pre", self.patch("*** Add File: a.txt\n+x"))[0],
         )
+
+    def test_scope_warning_is_returned_without_blocking(self):
+        self.ticket()
+        guard = self.project / "scripts/ticket-flow/inventory-guard.py"
+        subprocess.run(
+            (
+                "python3",
+                str(guard),
+                "set",
+                "--branch",
+                "feature/WORK-1-hooks",
+                "--files",
+                "allowed.txt",
+            ),
+            cwd=self.project,
+            check=True,
+            capture_output=True,
+        )
+        with patch.dict(os.environ, {"WORKFLOW_SCOPE_MODE": "warn"}):
+            code, _, warning = WORKFLOW.run(
+                self.project, "pre", self.patch("*** Add File: outside.txt\n+x")
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("Warning", warning)
+        self.assertIn("outside.txt", warning)
 
     def test_every_patch_file_checked(self):
         self.ticket()

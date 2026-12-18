@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import tempfile
 import unittest
@@ -28,6 +29,100 @@ class InventoryGuardTests(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+
+    def test_scope_review_reports_changed_paths_outside_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_repo(repo)
+            branch = "feature/WORK-1-test"
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "switch", "-c", branch],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            (repo / "committed.txt").write_text("committed")
+            subprocess.run(["git", "add", "committed.txt"], cwd=repo, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-m",
+                    "work",
+                ],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+            )
+            guard = _load_guard()
+            self.assertEqual(
+                guard.cmd_set(repo, branch, plan_path=None, files=["allowed.txt"]), 0
+            )
+            (repo / "allowed.txt").write_text("allowed")
+            (repo / "outside.txt").write_text("outside")
+            result = subprocess.run(
+                [
+                    "python3",
+                    str(GUARD_PATH),
+                    "review",
+                    "--branch",
+                    branch,
+                    "--path=proposed file.txt",
+                ],
+                cwd=repo,
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            review = json.loads(result.stdout)
+            self.assertEqual(review["outside"], ["committed.txt", "outside.txt"])
+            self.assertEqual(review["proposedOutside"], ["proposed file.txt"])
+            self.assertEqual(review["approved"], ["allowed.txt"])
+
+    def test_corrupt_inventory_blocks_without_overwriting_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            self._init_repo(repo)
+            inventory = repo / ".git" / "workflow-file-inventory.json"
+            for content in ("{broken", '{"feature/WORK-1-test": "not a list"}'):
+                inventory.write_text(content)
+                result = subprocess.run(
+                    [
+                        "python3",
+                        str(GUARD_PATH),
+                        "check",
+                        "--branch",
+                        "feature/WORK-1-test",
+                        "--path",
+                        "src/outside.ts",
+                    ],
+                    cwd=repo,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("preserve and restore", result.stderr)
+                self.assertEqual(inventory.read_text(), content)
 
     def test_parses_plan_inventory_blocks_outside_and_allows_after_permission(
         self,
@@ -69,6 +164,9 @@ class InventoryGuardTests(unittest.TestCase):
             # Out-of-scope file is blocked with exit code 2
             self.assertEqual(
                 guard.cmd_check(repo, branch, "src/not_in_inventory.ts"), 2
+            )
+            self.assertEqual(
+                guard.cmd_check(repo, branch, "src/not_in_inventory.ts", mode="warn"), 0
             )
 
             # Other branch is unaffected

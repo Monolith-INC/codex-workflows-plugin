@@ -9,9 +9,50 @@ Before using a tracker operation, call `workflow_tracking_status`. If tracking i
 paused, report that this skill is unavailable until `/resume-tracker` restores the
 configured provider.
 
-Fetch the work item through the configured tracker adapter and confirm that the
-current branch matches the configured ticket convention or the selected
-ticket-flow association. Reuse a branch already registered by ticket-flow.
+When setup is missing, invoke the existing bootstrap workflow and preserve the
+current branch and work. If configuration recovery or tracker access fails,
+explain the actual failure and offer retry or repair. Keep the selected tracker
+and its association; switch providers only when the person chooses that change.
+After recovery, resume the same work item rather than creating a replacement.
+
+When returning to a paused branch, use `ticket-flow.py resume` before continuing
+with Start. Resume restores the selected child from the pause checkpoint.
+If the branch tip changed, review the new commit and pass its exact SHA with
+`--accept-tip` after approval. If the tracker is unavailable or its scope differs,
+keep the checkpoint pending. Repair the saved tracker connection, then retry
+resume and continue the saved next action.
+
+Fetch the selected work item through the configured tracker adapter.
+
+If the selected item is Done, inspect its completion evidence before proceeding.
+Determine whether Done was recorded in error or completed work has returned; ask
+the person only if the available evidence does not establish the distinction.
+
+- For an erroneous Done, select `action: correct`. This restores the same item
+  ID to `in_progress`, records the reason durably, and preserves completion evidence.
+- For work that returned after verified completion, select `action: recur`. Leave
+  the original item Done and create one linked Backlog item with a title.
+
+Use the configured JSON local tracker. Call `tracker_preview_done_action` with
+`action`, `originalId`, a stable unique `operationId` for this decision, and
+the `reason`. For recurrence, include `title` and optionally `description`.
+Present the returned `snapshot` and `approvalDigest` for tracker-write approval
+under project rules. After approval, call `tracker_commit_done_action` with the
+unchanged `snapshot` and `approvalDigest`. Confirm the result before continuing.
+If the response is lost, retry the exact same snapshot and digest with the same
+operation ID. Do not change the payload or create a new operation. Reconcile
+conflicts or unconfirmed results.
+
+These actions require the atomic JSON local tracker capability. If unavailable,
+preserve the original item and report the recovery needed. Do not substitute
+separate artifact, transition, or create calls. Normal project Start and
+implementation approvals still apply to the corrected or new item.
+
+For unfinished work, reuse the verified ticket-flow association on the current
+branch. A configured naming convention can suggest a primary ticket. If the
+branch name does not identify it, supply `--primary TICKET` when starting the
+branch. Use `--ticket CHILD` to select a direct child. The branch does not need
+a ticket ID when the project has removed its naming convention.
 
 Call `tracker_activate_work_item` without `expectedPlan` to preview activation of
 the ticket and its eligible ancestors. After the project authorizes the start
@@ -26,3 +67,19 @@ ancestor. Apply the project's own implementation gates to the selected ticket
 and return the verified tracker state and specification artifact plan.
 
 If required specifications are missing, invoke write-spec and publish resulting artifacts through the integration gateway before implementation writes.
+
+When the project requires a protected Ready checkpoint, call
+`tracker_preview_story_ready` with the selected Story, exact specification
+revisions, file inventory and requirement-to-task links. Present the returned
+snapshot for the project's Ready approval. After approval, call
+`tracker_commit_story_ready` with that unchanged snapshot and approval digest.
+Confirm the returned receipt before proceeding; a retry with the same snapshot
+first reads back a previously committed receipt.
+
+Ready and Start are separate decisions. For Start, call
+`tracker_preview_story_start` with the same Story and exact Ready revision.
+Present its branch-bound plan for the project's Start approval, then call
+`tracker_commit_story_start` with that unchanged plan and approval digest.
+Confirm the selected Story and Start receipt before implementation. If either
+preview or commit fails, preserve the Story and reconcile the reported evidence;
+do not create another ticket to bypass it.

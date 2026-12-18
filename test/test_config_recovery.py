@@ -44,6 +44,19 @@ class ConfigurationRecoveryTests(TestCase):
         load_config(self.root)
         self.assertEqual(json.loads(self.path.read_text()), self.valid)
 
+    def test_invalid_naming_mode_recovers_the_last_valid_configuration(self):
+        load_config(self.root)
+        invalid = {
+            **self.valid,
+            "tracker": {
+                **self.valid["tracker"],
+                "ticketFlow": {"enabled": True, "prTitleMode": "ignore"},
+            },
+        }
+        self.path.write_text(json.dumps(invalid))
+        load_config(self.root)
+        self.assertEqual(json.loads(self.path.read_text()), self.valid)
+
     def test_invalid_source_branch_recovers_the_last_valid_configuration(self):
         load_config(self.root)
         invalid = {
@@ -88,3 +101,98 @@ class ConfigurationRecoveryTests(TestCase):
             load_config(self.root)
         self.assertIn("rerun bootstrap", str(raised.exception))
         self.assertEqual(self.path.read_text(), "{invalid")
+
+    def test_structured_safeguard_record_preserves_user_edits(self):
+        from scripts.integrations.config import write_config
+
+        policy = self.path.with_name("selected-safeguards.generated.md")
+        write_config(self.root, self.valid)
+        original_config = self.path.read_text()
+        self.assertIn('"scopeMode": "block"', policy.read_text())
+        policy.write_text(policy.read_text() + "User note\n")
+        modified = policy.read_text()
+        with self.assertRaisesRegex(ValueError, "Preserve the modified"):
+            write_config(self.root, {**self.valid, "branchTemplate": "{key}-{slug}"})
+        self.assertEqual(self.path.read_text(), original_config)
+        self.assertEqual(policy.read_text(), modified)
+
+    def test_runtime_upgrade_preserves_safeguard_record(self):
+        from scripts.installer.bootstrap import install_from_source
+        from scripts.integrations.config import write_config
+
+        write_config(self.root, self.valid)
+        policy = self.path.with_name("selected-safeguards.generated.md")
+        original = policy.read_bytes()
+        source = self.root / "source"
+        (source / "scripts").mkdir(parents=True)
+        install_from_source(source, self.path.parent)
+        self.assertEqual(policy.read_bytes(), original)
+
+    def test_receipt_verifier_requires_explicit_scoped_binding(self):
+        from scripts.integrations.config import write_config
+
+        verifier = {
+            "command": "/usr/bin/node",
+            "args": ["cli.js", "project", "verify-delivery"],
+            "associationTracker": "local_tracker",
+            "associationScope": "tickets",
+            "provider": "local",
+            "scope": "/project",
+        }
+        tracker = {
+            **self.valid["tracker"],
+            "ticketFlow": {"enabled": True, "receiptVerifier": verifier},
+        }
+        write_config(self.root, {**self.valid, "tracker": tracker})
+        invalid = {
+            **verifier,
+            "args": ["project", "verify-delivery", "--project=/other"],
+        }
+        with self.assertRaisesRegex(ValueError, "receiptVerifier"):
+            write_config(
+                self.root,
+                {
+                    **self.valid,
+                    "tracker": {
+                        **tracker,
+                        "ticketFlow": {"enabled": True, "receiptVerifier": invalid},
+                    },
+                },
+            )
+
+    def test_completion_command_requires_scoped_receipt_and_safe_arguments(self):
+        from scripts.integrations.config import write_config
+
+        verifier = {
+            "command": "/usr/bin/node",
+            "args": ["cli.js", "project", "verify-delivery"],
+            "associationTracker": "local_tracker",
+            "associationScope": "tickets",
+            "provider": "local",
+            "scope": "/project",
+        }
+        completion = {
+            "command": "/usr/bin/node",
+            "args": ["cli.js", "project", "closeout-delivery"],
+        }
+        policy = {
+            "enabled": True,
+            "receiptVerifier": verifier,
+            "completionCommand": completion,
+        }
+        write_config(
+            self.root,
+            {**self.valid, "tracker": {**self.valid["tracker"], "ticketFlow": policy}},
+        )
+        for invalid in (
+            {**policy, "receiptVerifier": None},
+            {**policy, "completionCommand": {**completion, "args": ["--input=/other"]}},
+        ):
+            with self.assertRaisesRegex(ValueError, "completionCommand"):
+                write_config(
+                    self.root,
+                    {
+                        **self.valid,
+                        "tracker": {**self.valid["tracker"], "ticketFlow": invalid},
+                    },
+                )

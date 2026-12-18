@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.31
+
+### Ticket lifecycle and tracker adapters
+
+- Preserve scoped branch associations and paused work through interruptions and configuration changes.
+- Apply selected safeguards and naming conventions across supported hosts, and verify delivery and completion evidence before closeout.
+- Support retry-keyed local tracker creation and sparse updates through the configured adapter. Local scope and file locking protect concurrent changes.
+- Require explicit Linear team and project configuration for native writes; supply these through `--integration-config`.
+- Keep Azure generic writes guarded; use its scoped, revision-checked operations where supported.
+
 ## 0.5.30
 
 ### Ticket activation

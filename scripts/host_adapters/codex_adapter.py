@@ -35,7 +35,16 @@ def parse_codex_payload(
 
 def format_codex_decision(decision: PolicyDecision) -> dict[str, Any]:
     if not decision.is_denied():
-        return {}
+        return (
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": decision.reason,
+                }
+            }
+            if decision.reason
+            else {}
+        )
 
     return {
         "hookSpecificOutput": {

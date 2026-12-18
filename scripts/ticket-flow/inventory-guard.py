@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -101,9 +102,20 @@ def _load_state(path: Path) -> dict[str, list[str]]:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(
+            f"Cannot read approved inventory at {path}; preserve and restore it."
+        ) from error
+    if not isinstance(data, dict) or any(
+        not isinstance(branch, str)
+        or not isinstance(files, list)
+        or any(not isinstance(item, str) for item in files)
+        for branch, files in data.items()
+    ):
+        raise ValueError(
+            f"Invalid approved inventory at {path}; preserve and restore it."
+        )
+    return data
 
 
 def _save_state(path: Path, state: dict[str, list[str]]) -> None:
@@ -112,13 +124,33 @@ def _save_state(path: Path, state: dict[str, list[str]]) -> None:
     os.replace(tmp, path)
 
 
-def is_path_allowed(rel_path: str, approved: list[str]) -> bool:
+def plan_paths(cwd: Path) -> tuple[str, ...]:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from integrations.config import load_config
+    from integrations.contracts import IntegrationError
+
+    try:
+        options = load_config(cwd).tracker.get("ticketFlow", {})
+        return tuple(options.get("planPaths", []))
+    except IntegrationError as error:
+        if error.code != "not_configured":
+            raise ValueError(
+                f"Cannot verify project scope settings: {error}"
+            ) from error
+        return tuple(
+            filter(None, os.environ.get("WORKFLOW_PLAN_PATHS", "").split(os.pathsep))
+        )
+
+
+def is_path_allowed(
+    rel_path: str, approved: list[str], plan_dirs: tuple[str, ...]
+) -> bool:
     norm = _normalize_rel(rel_path)
     if any(
         norm.lower().startswith(prefix.lower().rstrip("/") + "/")
         for prefix in (
             *ALWAYS_ALLOWED_PREFIXES,
-            *filter(None, os.environ.get("WORKFLOW_PLAN_PATHS", "").split(os.pathsep)),
+            *plan_dirs,
         )
     ):
         return True
@@ -175,20 +207,112 @@ def cmd_clear(cwd: Path, branch: str) -> int:
     return 0
 
 
-def cmd_check(cwd: Path, branch: str, rel_path: str) -> int:
+def cmd_check(cwd: Path, branch: str, rel_path: str, *, mode: str = "block") -> int:
     inv_file = _inventory_file(cwd)
     state = _load_state(inv_file)
     if branch not in state:
         return 0
-    if is_path_allowed(rel_path, state[branch]):
+    if is_path_allowed(rel_path, state[branch], plan_paths(cwd)):
         return 0
     norm = _normalize_rel(rel_path)
+    command = ("python3", str(Path(__file__)))
+    review = shlex.join((*command, "review", "--branch", branch, f"--path={norm}"))
+    allow = shlex.join((*command, "allow", "--branch", branch, "--", norm))
     sys.stderr.write(
-        f"Blocked: '{norm}' is outside the approved file inventory for branch '{branch}'. "
-        "Ask the user for permission first, then record the addition with: "
-        f"python3 {Path(__file__)} allow --branch {branch} {norm}\n"
+        f"{'Warning' if mode == 'warn' else 'Blocked'}: {norm!r} is outside the approved file inventory for {branch!r}.\n"
+        f"Review the proposed change and current scope with {review}\n"
+        f"Explain why this file is needed. Choose an in-scope alternative or, with the requester's approval, expand the inventory with {allow}\n"
     )
-    return 2
+    return 0 if mode == "warn" else 2
+
+
+def cmd_review(cwd: Path, branch: str, proposed: tuple[str, ...] = ()) -> int:
+    current = subprocess.check_output(
+        ["git", "-C", str(cwd), "branch", "--show-current"], text=True
+    ).strip()
+    if branch != current:
+        raise ValueError(f"Switch to {branch} before reviewing its scope.")
+    state = _load_state(_inventory_file(cwd))
+    if branch not in state:
+        sys.stderr.write(
+            "Blocked: no approved inventory is recorded for this branch.\n"
+        )
+        return 2
+
+    def paths(*args: str) -> tuple[str, ...]:
+        return tuple(
+            filter(
+                None,
+                subprocess.check_output(
+                    ["git", "-C", str(cwd), *args, "-z"], text=True
+                ).split("\0"),
+            )
+        )
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ticket_flow import source_branch
+
+    has_head = (
+        subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--verify", "--quiet", "HEAD"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    base = source_branch(cwd)
+    refs = (f"refs/remotes/origin/{base}", f"refs/heads/{base}")
+    available = tuple(
+        ref
+        for ref in refs
+        if subprocess.run(
+            ["git", "-C", str(cwd), "rev-parse", "--verify", "--quiet", ref],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if has_head and not available:
+        raise ValueError(
+            f"Cannot verify source branch {base}; fetch or restore it before scope review."
+        )
+    committed = (
+        paths("diff", "--name-only", f"{available[0]}...HEAD") if has_head else ()
+    )
+    changed = sorted(
+        set(
+            committed
+            + paths("diff", "--name-only")
+            + paths("diff", "--cached", "--name-only")
+            + paths("ls-files", "--others", "--exclude-standard")
+        )
+    )
+    plan_dirs = plan_paths(cwd)
+    inventory = state[branch]
+    proposed_paths = sorted(set(map(_normalize_rel, proposed)))
+    sys.stdout.write(
+        json.dumps(
+            {
+                "branch": branch,
+                "approved": inventory,
+                "changed": changed,
+                "proposed": proposed_paths,
+                "outside": [
+                    path
+                    for path in changed
+                    if not is_path_allowed(path, inventory, plan_dirs)
+                ],
+                "proposedOutside": [
+                    path
+                    for path in proposed_paths
+                    if not is_path_allowed(path, inventory, plan_dirs)
+                ],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -225,6 +349,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_check.add_argument("--branch", required=True)
     p_check.add_argument("--path", required=True)
+    p_check.add_argument("--mode", choices=("block", "warn"), default="block")
+
+    p_review = sub.add_parser(
+        "review", help="Show changed files outside the approved inventory."
+    )
+    p_review.add_argument("--branch", required=True)
+    p_review.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        help="Include a proposed path before editing.",
+    )
 
     args = parser.parse_args(argv)
     cwd = Path.cwd()
@@ -240,9 +376,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "clear":
         return cmd_clear(cwd, args.branch)
     if args.command == "check":
-        return cmd_check(cwd, args.branch, args.path)
+        return cmd_check(cwd, args.branch, args.path, mode=args.mode)
+    if args.command == "review":
+        return cmd_review(cwd, args.branch, tuple(args.path))
     return 2
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"Blocked: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
