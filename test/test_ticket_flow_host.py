@@ -14,6 +14,86 @@ from scripts.policy.events import CanonicalToolEvent
 
 
 class TicketFlowHostTests(TestCase):
+    def test_configured_scope_mode_warns_or_blocks_without_losing_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", "-b", "main", directory], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    directory,
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    directory,
+                    "switch",
+                    "-q",
+                    "-c",
+                    "feature/WORK-1-example",
+                ],
+                check=True,
+            )
+            config_dir = root / ".codex-workflows"
+            config_dir.mkdir()
+            path = config_dir / "integrations.json"
+            config = {
+                "schemaVersion": 1,
+                "branchTemplate": "{category}/{key}-{slug}",
+                "tracker": {
+                    "adapter": "local_tracker",
+                    "ticketFlow": {"enabled": True, "scopeMode": "warn"},
+                },
+                "scm": {"adapter": "github"},
+            }
+            path.write_text(json.dumps(config))
+            guard = (
+                Path(__file__).resolve().parents[1]
+                / "scripts/ticket-flow/inventory-guard.py"
+            )
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(guard),
+                    "set",
+                    "--branch",
+                    "feature/WORK-1-example",
+                    "--files",
+                    "allowed.txt",
+                ],
+                cwd=root,
+                check=True,
+                capture_output=True,
+            )
+            event = CanonicalToolEvent(
+                client="codex",
+                tool_name="Write",
+                workspace_root=directory,
+                branch="feature/WORK-1-example",
+            )
+            payload = {"tool_input": {"file_path": str(root / "outside.txt")}}
+            warning = _evaluate_ticket_flow(event, payload)
+            self.assertTrue(warning.allowed)
+            self.assertIn("Warning", warning.reason)
+            config["tracker"]["ticketFlow"]["scopeMode"] = "block"
+            path.write_text(json.dumps(config))
+            blocked = _evaluate_ticket_flow(event, payload)
+            self.assertFalse(blocked.allowed)
+            self.assertIn("Blocked", blocked.reason)
+
     def test_enabled_policy_blocks_edit_on_source_branch(self):
         with tempfile.TemporaryDirectory() as directory:
             subprocess.run(["git", "init", "-q", "-b", "main", directory], check=True)

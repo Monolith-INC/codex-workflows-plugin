@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,34 @@ from .config import load_config, set_tracking_mode
 from .contracts import IntegrationError, LogicalState
 
 TOOLS = [
+    {
+        "name": "tracker_preview_done_action",
+        "description": "Preview correction or recurrence of a completed local item.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "originalId", "operationId", "reason"],
+            "properties": {
+                "action": {"type": "string", "enum": ["correct", "recur"]},
+                "originalId": {"type": "string"},
+                "operationId": {"type": "string"},
+                "reason": {"type": "string"},
+                "title": {"type": "string"},
+                "description": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_commit_done_action",
+        "description": "Commit or recover the exact approved Done action.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["snapshot", "approvalDigest"],
+            "properties": {
+                "snapshot": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
     {
         "name": "tracker_get_work_item",
         "description": "Retrieve one configured tracker work item.",
@@ -39,6 +68,39 @@ TOOLS = [
                 "title": {"type": "string"},
                 "description": {"type": "string"},
                 "parentRef": {"type": "string"},
+                "requestKey": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            },
+        },
+    },
+    {
+        "name": "tracker_update_work_item",
+        "description": "Update neutral work item fields.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "changes"],
+            "properties": {
+                "ref": {"type": "string"},
+                "changes": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "additionalProperties": False,
+                    "properties": {
+                        "title": {"type": "string"},
+                        "description": {"type": "string"},
+                        "parent": {"type": "string"},
+                    },
+                },
+            },
+        },
+    },
+    {
+        "name": "tracker_find_create_request",
+        "description": "Read the item associated with a creation request key.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["requestKey"],
+            "properties": {
+                "requestKey": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
             },
         },
     },
@@ -49,6 +111,222 @@ TOOLS = [
             "type": "object",
             "required": ["ref"],
             "properties": {"ref": {"type": "string"}},
+        },
+    },
+    {
+        "name": "tracker_commit_delivery_input",
+        "description": "Recover or commit the exact approved delivery input.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["input", "approvalDigest"],
+            "properties": {
+                "input": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_commit_local_delivery_input",
+        "description": "Recover or commit approved delivery only to a local tracker.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["input", "approvalDigest"],
+            "properties": {
+                "input": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_commit_ready_input",
+        "description": "Recover or commit the exact approved Ready input.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["input", "approvalDigest"],
+            "properties": {
+                "input": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_commit_start_input",
+        "description": "Recover or commit the exact approved branch-bound Start input.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "key", "branch", "readyRevision", "approvalDigest"],
+            "properties": {
+                "ref": {"type": "string"},
+                "key": {"type": "string"},
+                "branch": {"type": "string"},
+                "readyRevision": {"type": "string"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_resume_story",
+        "description": "Determine the next step for a published Story.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {
+                "ref": {"type": "string"},
+                "head": {"type": ["string", "null"]},
+            },
+        },
+    },
+    {
+        "name": "tracker_assess_story_progress",
+        "description": "Assess current Story verification and review evidence against the checked-out revision.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {
+                "ref": {"type": "string"},
+                "head": {"type": ["string", "null"]},
+            },
+        },
+    },
+    {
+        "name": "tracker_preview_delivery",
+        "description": "Preview exact reviewed delivery and parent completion evidence.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["input"],
+            "properties": {"input": {"type": "object"}},
+        },
+    },
+    {
+        "name": "tracker_commit_delivery",
+        "description": "Apply an explicitly approved delivery through the guarded tracker capability and verify read-back.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["snapshot", "approvalDigest"],
+            "properties": {
+                "snapshot": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_verify_delivery_receipt",
+        "description": "Read back and verify the selected Story's delivery receipt.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {"ref": {"type": "string"}, "receipt": {"type": "object"}},
+        },
+    },
+    {
+        "name": "tracker_verify_story_ready",
+        "description": "Read back the exact Ready receipt without granting Start.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "readyRevision"],
+            "properties": {
+                "ref": {"type": "string"},
+                "readyRevision": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_recover_story_start",
+        "description": "Read back the exact Start receipt for an existing Story and branch.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "readyRevision", "branch"],
+            "properties": {
+                "ref": {"type": "string"},
+                "readyRevision": {"type": "string"},
+                "branch": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_preview_story_start",
+        "description": "Preview a separate Start approval for the selected Story, branch and Ready receipt.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "readyRevision"],
+            "properties": {
+                "ref": {"type": "string"},
+                "readyRevision": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_commit_story_start",
+        "description": "Apply an explicitly approved Start preview through a guarded tracker capability and verify read-back.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["plan", "approvalDigest"],
+            "properties": {
+                "plan": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_commit_story_ready",
+        "description": "Apply an explicitly approved Ready preview through a guarded tracker capability and verify read-back.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["snapshot", "approvalDigest"],
+            "properties": {
+                "snapshot": {"type": "object"},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "tracker_preview_story_ready",
+        "description": "Preview Story Ready prerequisites without changing tracker state.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "revisions", "files", "coverage"],
+            "properties": {
+                "ref": {"type": "string"},
+                "key": {"type": "string"},
+                "revisions": {"type": "object"},
+                "files": {"type": "array"},
+                "coverage": {"type": "array"},
+            },
+        },
+    },
+    {
+        "name": "tracker_assess_story_specifications",
+        "description": "Check the exact required specification artifacts for a Story.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "revisions"],
+            "properties": {
+                "ref": {"type": "string"},
+                "revisions": {"type": "object"},
+            },
+        },
+    },
+    {
+        "name": "tracker_assess_story_coverage",
+        "description": "Check requirement-to-task coverage against the selected Story and exact requirements revision.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref", "requirementsRevision", "coverage"],
+            "properties": {
+                "ref": {"type": "string"},
+                "requirementsRevision": {"type": "string"},
+                "coverage": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["requirement", "task"],
+                        "properties": {
+                            "requirement": {"type": "string"},
+                            "task": {"type": "string"},
+                        },
+                    },
+                },
+            },
         },
     },
     {
@@ -203,21 +481,310 @@ def handle_call(
             )
         tracker = tracker_adapter(config.tracker)
         match name:
+            case "tracker_preview_done_action":
+                from .done_action import preview
+
+                return preview(tracker, config, args)
+            case "tracker_commit_done_action":
+                from .done_action import commit
+
+                return commit(
+                    tracker, config, args.get("snapshot"), args.get("approvalDigest")
+                )
             case "tracker_get_work_item":
                 return _serialize(tracker.get_work_item(args["ref"]))
             case "tracker_search_work_items":
                 return tracker.search_work_items(args["query"], args.get("cursor"))
             case "tracker_create_work_item":
-                return _serialize(
-                    tracker.create_work_item(
-                        args["kind"],
-                        args["title"],
-                        args.get("description", ""),
-                        args.get("parentRef"),
-                    )
+                values = (
+                    args["kind"],
+                    args["title"],
+                    args.get("description", ""),
+                    args.get("parentRef"),
                 )
+                key = args.get("requestKey")
+                if key is not None and (
+                    not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key)
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply a valid creation request key."
+                    )
+                if key is not None and tracker.config.get("adapter") != "local_tracker":
+                    raise IntegrationError(
+                        "unsupported_capability",
+                        "This tracker does not support keyed creation.",
+                    )
+                return _serialize(
+                    tracker.create_work_item(*values)
+                    if key is None
+                    else tracker.create_work_item(*values, request_key=key)
+                )
+            case "tracker_update_work_item":
+                changes = args.get("changes")
+                if (
+                    not isinstance(args.get("ref"), str)
+                    or not args["ref"]
+                    or not isinstance(changes, dict)
+                    or not changes
+                    or not set(changes) <= {"title", "description", "parent"}
+                    or not all(isinstance(value, str) for value in changes.values())
+                    or ("title" in changes and not changes["title"].strip())
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply a work item and valid neutral field changes.",
+                    )
+                return _serialize(tracker.update_work_item(args["ref"], changes))
+            case "tracker_find_create_request":
+                key = args.get("requestKey")
+                if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply a valid creation request key."
+                    )
+                return _serialize(tracker.find_create_request(key))
             case "tracker_list_children":
                 return [_serialize(item) for item in tracker.list_children(args["ref"])]
+            case (
+                "tracker_commit_delivery_input" | "tracker_commit_local_delivery_input"
+            ):
+                from scripts.integrations.story_delivery import commit_delivery_input
+
+                approved = args.get("approvalDigest")
+                if not isinstance(approved, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the exact delivery approval digest.",
+                    )
+                if name == "tracker_commit_local_delivery_input":
+                    from scripts.integrations.story_ready import _scope
+
+                    if _scope(tracker).get("adapter") != "local":
+                        raise IntegrationError(
+                            "unsupported_capability",
+                            "Local delivery requires a local tracker.",
+                        )
+                return commit_delivery_input(
+                    tracker, config, args.get("input"), approved
+                )
+            case "tracker_commit_ready_input":
+                from scripts.integrations.story_ready import commit_ready_input
+
+                raw, approved = args.get("input"), args.get("approvalDigest")
+                if not isinstance(raw, dict) or not isinstance(approved, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the exact Ready input and approval digest.",
+                    )
+                return commit_ready_input(tracker, config, raw, approved)
+            case "tracker_commit_start_input":
+                from scripts.integrations.story_ready import commit_start_input
+
+                values = tuple(
+                    args.get(key)
+                    for key in (
+                        "ref",
+                        "key",
+                        "branch",
+                        "readyRevision",
+                        "approvalDigest",
+                    )
+                )
+                if not all(isinstance(value, str) and value for value in values):
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply the exact approved Start input."
+                    )
+                return commit_start_input(tracker, config, *values)
+            case "tracker_resume_story":
+                from scripts.integrations.story_delivery import resume_story
+
+                ref, head = args.get("ref"), args.get("head")
+                if (
+                    not isinstance(ref, str)
+                    or not ref
+                    or (head is not None and not isinstance(head, str))
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply the Story and current revision."
+                    )
+                return resume_story(tracker, config, ref, head)
+            case "tracker_assess_story_progress":
+                from scripts.integrations.story_delivery import assess_story_progress
+
+                ref, head = args.get("ref"), args.get("head")
+                if (
+                    not isinstance(ref, str)
+                    or not ref
+                    or (head is not None and not isinstance(head, str))
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply the Story and current revision."
+                    )
+                return assess_story_progress(tracker, ref, head)
+            case "tracker_preview_delivery":
+                from scripts.integrations.story_delivery import preview_delivery
+
+                return preview_delivery(tracker, config, args.get("input"))
+            case "tracker_commit_delivery":
+                from scripts.integrations.story_delivery import commit_delivery
+
+                snapshot, approved = args.get("snapshot"), args.get("approvalDigest")
+                if not isinstance(snapshot, dict) or not isinstance(approved, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the exact delivery snapshot and approval digest.",
+                    )
+                try:
+                    return commit_delivery(tracker, config, snapshot, approved)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "The delivery snapshot is incomplete or invalid.",
+                    ) from error
+            case "tracker_verify_delivery_receipt":
+                from scripts.integrations.story_delivery import verify_delivery_receipt
+
+                ref = args.get("ref")
+                if not isinstance(ref, str) or not ref:
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply the exact Story reference."
+                    )
+                expected = args.get("receipt")
+                if expected is not None and not isinstance(expected, dict):
+                    raise IntegrationError(
+                        "invalid_arguments", "Supply a valid delivery receipt."
+                    )
+                return verify_delivery_receipt(tracker, config, ref, expected)
+            case "tracker_verify_story_ready":
+                from scripts.integrations.story_ready import verify_story_ready
+
+                ref, revision = args.get("ref"), args.get("readyRevision")
+                if not isinstance(ref, str) or not ref or not isinstance(revision, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the Story and exact Ready revision.",
+                    )
+                return verify_story_ready(tracker, config, ref, revision)
+            case "tracker_recover_story_start":
+                from scripts.integrations.story_ready import recover_story_start
+
+                ref, revision, branch = (
+                    args.get("ref"),
+                    args.get("readyRevision"),
+                    args.get("branch"),
+                )
+                if not all(
+                    isinstance(value, str) and value
+                    for value in (ref, revision, branch)
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the Story, Ready revision and branch.",
+                    )
+                return recover_story_start(tracker, config, ref, revision, branch)
+            case "tracker_preview_story_start":
+                from scripts.integrations.story_ready import preview_story_start
+
+                ref, revision = args.get("ref"), args.get("readyRevision")
+                if not isinstance(ref, str) or not ref or not isinstance(revision, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the Story and exact Ready revision.",
+                    )
+                return preview_story_start(tracker, config, ref, revision)
+            case "tracker_commit_story_start":
+                from scripts.integrations.story_ready import commit_story_start
+
+                plan, approved = args.get("plan"), args.get("approvalDigest")
+                if not isinstance(plan, dict) or not isinstance(approved, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the exact Start plan and approval digest.",
+                    )
+                try:
+                    return commit_story_start(tracker, config, plan, approved)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise IntegrationError(
+                        "invalid_arguments", "The Start plan is incomplete or invalid."
+                    ) from error
+            case "tracker_commit_story_ready":
+                from scripts.integrations.story_ready import commit_story_ready
+
+                snapshot, approved = args.get("snapshot"), args.get("approvalDigest")
+                if not isinstance(snapshot, dict) or not isinstance(approved, str):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the exact approved Ready snapshot and digest.",
+                    )
+                try:
+                    return commit_story_ready(tracker, config, snapshot, approved)
+                except (KeyError, TypeError, ValueError) as error:
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "The Ready snapshot is incomplete or invalid.",
+                    ) from error
+            case "tracker_preview_story_ready":
+                from scripts.integrations.story_ready import preview_story_ready
+
+                return preview_story_ready(tracker, config, args)
+            case "tracker_assess_story_specifications":
+                from scripts.integrations.contracts import WorkItemKind
+                from scripts.integrations.tracker_bindings import read_tracker_item
+                from scripts.policy.story_readiness import required_artifacts_decision
+
+                ref, revisions = args.get("ref"), args.get("revisions")
+                if (
+                    not isinstance(ref, str)
+                    or not ref
+                    or not isinstance(revisions, dict)
+                    or not all(
+                        isinstance(revisions.get(kind), str)
+                        for kind in ("requirements", "implementation-plan", "tech-spec")
+                    )
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the Story and three specification revisions.",
+                    )
+                story = read_tracker_item(tracker, ref)
+                if story.kind != WorkItemKind.USER_STORY:
+                    raise IntegrationError(
+                        "invalid_arguments", "Select an existing Story."
+                    )
+                decision = required_artifacts_decision(
+                    tracker.list_artifacts(story.id), revisions
+                )
+                return {"allowed": decision.allowed, "reason": decision.reason}
+            case "tracker_assess_story_coverage":
+                from scripts.policy.story_readiness import assess_tracker_coverage
+
+                ref, revision, coverage = (
+                    args.get("ref"),
+                    args.get("requirementsRevision"),
+                    args.get("coverage"),
+                )
+                if (
+                    not isinstance(ref, str)
+                    or not ref
+                    or not isinstance(revision, str)
+                    or not isinstance(coverage, list)
+                    or not all(
+                        isinstance(edge, dict)
+                        and isinstance(edge.get("requirement"), str)
+                        and isinstance(edge.get("task"), str)
+                        for edge in coverage
+                    )
+                ):
+                    raise IntegrationError(
+                        "invalid_arguments",
+                        "Supply the Story, requirements revision and coverage links.",
+                    )
+                decision = assess_tracker_coverage(
+                    tracker,
+                    ref,
+                    revision,
+                    tuple((edge["requirement"], edge["task"]) for edge in coverage),
+                )
+                return {"allowed": decision.allowed, "reason": decision.reason}
             case "tracker_activate_work_item":
                 reconcile = args.get("reconcile", False)
                 if not isinstance(reconcile, bool):
@@ -232,12 +799,12 @@ def handle_call(
                         "activation_plan_changed",
                         "Preview the changed activation plan again.",
                     )
-                return apply_activation(tracker, plan)
+                return apply_activation(tracker, plan, config)
             case "tracker_transition_work_item" if (
                 args["state"] == LogicalState.IN_PROGRESS
             ):
                 plan = plan_activation(tracker, args["ref"], reconcile=False)
-                result = apply_activation(tracker, plan)
+                result = apply_activation(tracker, plan, config)
                 if result["status"] != "activated":
                     raise IncompleteActivation(result)
                 return _serialize(tracker.get_activation_item(plan.items[0].id))

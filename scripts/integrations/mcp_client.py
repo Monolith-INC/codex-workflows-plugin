@@ -22,10 +22,18 @@ class StdioMcpClient:
     avoids leaking provider sessions into host hook processes.
     """
 
-    def __init__(self, command: str, args: list[str], *, timeout: float = 30.0):
+    def __init__(
+        self,
+        command: str,
+        args: list[str],
+        *,
+        timeout: float = 30.0,
+        environment: dict[str, str] | None = None,
+    ):
         self.command = command
         self.args = list(args)
         self.timeout = timeout
+        self.environment = dict(environment or {})
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Negotiate initialize and return provider tool descriptors from tools/list."""
@@ -68,7 +76,7 @@ class StdioMcpClient:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
-                env=os.environ.copy(),
+                env={**os.environ, **self.environment},
             )
         except OSError as exc:
             raise IntegrationError(
@@ -145,7 +153,9 @@ class StdioMcpClient:
         )
 
 
-def client_from_connection(connection: dict[str, Any]) -> StdioMcpClient:
+def client_from_connection(
+    connection: dict[str, Any], *, environment: dict[str, str] | None = None
+) -> StdioMcpClient:
     command = connection.get("command")
     args = connection.get("args", [])
     if not isinstance(command, str) or not command or not isinstance(args, list):
@@ -155,7 +165,10 @@ def client_from_connection(connection: dict[str, Any]) -> StdioMcpClient:
     expanded_command = os.path.expandvars(command)
     expanded_args = [os.path.expandvars(str(item)) for item in args]
     return StdioMcpClient(
-        expanded_command, expanded_args, timeout=float(connection.get("timeout", 30))
+        expanded_command,
+        expanded_args,
+        timeout=float(connection.get("timeout", 30)),
+        environment=environment,
     )
 
 

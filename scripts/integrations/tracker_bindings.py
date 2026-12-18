@@ -10,6 +10,7 @@ from uuid import UUID
 
 from .adapters import TrackerAdapter, _work_item
 from .contracts import IntegrationError, WorkItem
+from .local_identity import numeric_alias
 
 AZURE_BATCH_SIZE = 200
 AZURE_CHILD_FIELDS = (
@@ -187,7 +188,15 @@ def read_tracker_item(adapter: TrackerAdapter, ref: str) -> WorkItem:
             item.provider_data.get("key"),
         )
         if not ref or not any(
-            isinstance(alias, str) and alias == ref for alias in aliases
+            isinstance(alias, str)
+            and (
+                alias == ref
+                or (
+                    adapter.config.get("adapter") == "local_tracker"
+                    and numeric_alias(ref, alias)
+                )
+            )
+            for alias in aliases
         ):
             raise IntegrationError(
                 "source_scope_mismatch", "The provider returned a different work item."

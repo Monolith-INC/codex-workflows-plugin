@@ -7,12 +7,23 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from .branch_convention import valid_branch_template, valid_title_template
 from .contracts import IntegrationError
 
 CONFIG_RELATIVE_PATH = ".codex-workflows/integrations.json"
+
+
+def valid_association_repository(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,159}", value))
+        and "//" not in value
+        and ".." not in value
+    )
 
 
 @dataclass(frozen=True)
@@ -53,7 +64,7 @@ def load_config(project_root: Path | None = None) -> IntegrationConfig:
     tracker = raw["tracker"]
     scm = raw["scm"]
     branch_template = raw["branchTemplate"]
-    if "branchPattern" not in tracker:
+    if branch_template == "" or "branchPattern" not in tracker:
         tracker = {**tracker, "branchPattern": branch_template}
     tracker = {**tracker, "projectRoot": str(root)}
     tracking = raw.get("tracking")
@@ -71,14 +82,107 @@ def _validated_config(text: str) -> dict[str, Any]:
     if not isinstance(raw.get("scm"), dict) or not raw["scm"].get("adapter"):
         raise ValueError("scm.adapter is required")
     template = raw.get("branchTemplate")
-    if not isinstance(template, str) or "{key}" not in template:
-        raise ValueError("branchTemplate must contain {key}")
+    if not valid_branch_template(template):
+        raise ValueError("branchTemplate must be empty or contain {key}")
     options = raw["tracker"].get("ticketFlow")
     if options is not None:
         if not isinstance(options, dict) or not isinstance(
             options.get("enabled", False), bool
         ):
             raise ValueError("tracker.ticketFlow must contain a boolean enabled value")
+        title = options.get("prTitleTemplate")
+        if title not in (None, "") and (
+            not isinstance(title, str) or not valid_title_template(title)
+        ):
+            raise ValueError(
+                "PR title template must be empty or contain {key} and {title} once."
+            )
+        if not isinstance(options.get("shareAssociations", False), bool):
+            raise ValueError("ticket-flow shareAssociations must be a boolean")
+        invalid_mode = next(
+            (
+                name
+                for name in ("scopeMode", "oneTicketMode", "branchMode", "prTitleMode")
+                if options.get(name, "block") not in ("block", "warn")
+            ),
+            None,
+        )
+        if invalid_mode is not None:
+            raise ValueError(f"ticket-flow {invalid_mode} must be block or warn")
+        small = options.get("smallEdit", {"mode": "block"})
+        if not isinstance(small, dict) or small.get("mode") not in ("block", "allow"):
+            raise ValueError("ticket-flow smallEdit must select block or allow")
+        if small["mode"] == "allow" and (
+            not isinstance(small.get("maxBytes"), int)
+            or isinstance(small.get("maxBytes"), bool)
+            or not 1 <= small["maxBytes"] <= 8192
+            or not isinstance(small.get("paths"), list)
+            or not small["paths"]
+            or any(
+                not isinstance(path, str)
+                or not path
+                or os.path.isabs(path)
+                or ".." in Path(path).parts
+                or Path(path) == Path(".")
+                for path in small["paths"]
+            )
+        ):
+            raise ValueError(
+                "Allowed small edits require relative paths and a byte limit from 1 to 8192"
+            )
+        verifier = options.get("receiptVerifier")
+        if verifier is not None and (
+            not isinstance(verifier, dict)
+            or not isinstance(verifier.get("command"), str)
+            or not os.path.isabs(verifier["command"])
+            or not isinstance(verifier.get("args"), list)
+            or any(
+                not isinstance(arg, str)
+                or not arg
+                or arg in {"--id", "--project"}
+                or arg.startswith(("--id=", "--project="))
+                for arg in verifier["args"]
+            )
+            or any(
+                not isinstance(verifier.get(key), str) or not verifier[key].strip()
+                for key in (
+                    "associationTracker",
+                    "associationScope",
+                    "provider",
+                    "scope",
+                )
+            )
+        ):
+            raise ValueError(
+                "ticket-flow receiptVerifier requires an absolute command, safe arguments and explicit scoped binding"
+            )
+        completion = options.get("completionCommand")
+        if completion is not None and (
+            verifier is None
+            or not isinstance(completion, dict)
+            or not isinstance(completion.get("command"), str)
+            or not os.path.isabs(completion["command"])
+            or not isinstance(completion.get("args"), list)
+            or any(
+                not isinstance(arg, str)
+                or not arg
+                or arg in {"--input", "--approve-digest", "--project"}
+                or arg.startswith(("--input=", "--approve-digest=", "--project="))
+                for arg in completion["args"]
+            )
+        ):
+            raise ValueError(
+                "ticket-flow completionCommand requires an absolute command, safe arguments and a receiptVerifier"
+            )
+        repository = options.get("associationRepository")
+        if repository is not None and not valid_association_repository(repository):
+            raise ValueError(
+                "ticket-flow associationRepository must be an explicit repository identifier"
+            )
+        if options.get("shareAssociations") and repository is None:
+            raise ValueError(
+                "shared associations require an explicit repository identifier"
+            )
         base = options.get("baseBranch", "main")
         if (
             not isinstance(base, str)
@@ -162,6 +266,56 @@ def _restore_config(
         ) from error
 
 
+def policy_markdown(payload: dict[str, Any]) -> str:
+    tracker = payload["tracker"]
+    policy = tracker.get("ticketFlow", {})
+    title_template = policy.get("prTitleTemplate")
+    choices = {
+        "branchTemplate": payload["branchTemplate"] or "disabled",
+        "branchMode": policy.get("branchMode", "block"),
+        "prTitleTemplate": (
+            "starts with ticket key"
+            if title_template is None
+            else title_template or "disabled"
+        ),
+        "prTitleMode": policy.get("prTitleMode", "block"),
+        "ticketFlowEnabled": policy.get("enabled", False),
+        "scopeMode": policy.get("scopeMode", "block"),
+        "oneTicketMode": policy.get("oneTicketMode", "block"),
+        "smallEdit": policy.get("smallEdit", {"mode": "block"}),
+        "shareAssociations": policy.get("shareAssociations", False),
+        "receiptVerifierConfigured": "receiptVerifier" in policy,
+        "completionCommandConfigured": "completionCommand" in policy,
+        "baseBranch": policy.get("baseBranch", "main"),
+    }
+    rendered = "\n".join(
+        f"    {line}"
+        for line in json.dumps(choices, indent=2, sort_keys=True).splitlines()
+    )
+    body = (
+        "# Selected workflow safeguards\n\nGenerated from integrations.json. Change selections through setup.\n\n"
+        + rendered
+        + "\n"
+    )
+    return (
+        f"<!-- codex-workflows-policy:{sha256(body.encode()).hexdigest()} -->\n{body}"
+    )
+
+
+def check_policy_file(path: Path) -> None:
+    if path.is_symlink():
+        raise OSError(f"Refusing to replace symlinked safeguard record {path}.")
+    if not path.exists():
+        return
+    text = path.read_text(encoding="utf-8")
+    marker, separator, body = text.partition("\n")
+    expected = f"<!-- codex-workflows-policy:{sha256(body.encode()).hexdigest()} -->"
+    if not separator or marker != expected:
+        raise ValueError(
+            f"Preserve the modified safeguard record {path} and reconcile it before setup."
+        )
+
+
 def write_config(project_root: Path, payload: dict[str, Any]) -> Path:
     if payload.get("schemaVersion") != 1:
         raise ValueError("configuration schemaVersion must be 1")
@@ -169,8 +323,11 @@ def write_config(project_root: Path, payload: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     _validated_config(content)
+    policy_path = path.with_name("selected-safeguards.generated.md")
+    check_policy_file(policy_path)
     _atomic_config_write(path, content)
     _atomic_config_write(path.with_name(path.name + ".last-good"), content)
+    _atomic_config_write(policy_path, policy_markdown(payload))
     return path
 
 

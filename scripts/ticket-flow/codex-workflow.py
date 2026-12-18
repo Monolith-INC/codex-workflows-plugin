@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Translate Codex events; the Claude hooks remain the workflow authority."""
 
+import argparse
 import json
 import os
 import subprocess
@@ -67,9 +68,11 @@ def normalized_events(event: dict) -> tuple[dict, ...]:
             return ({**event, "cwd": cwd},)
 
 
-def invoke(project: Path, hook: str, event: dict) -> subprocess.CompletedProcess:
+def invoke(
+    project: Path, hook: str, event: dict, *arguments: str
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ("bash", str(Path(__file__).resolve().parent / hook)),
+        ("bash", str(Path(__file__).resolve().parent / hook), *arguments),
         input=json.dumps(event),
         text=True,
         capture_output=True,
@@ -78,19 +81,45 @@ def invoke(project: Path, hook: str, event: dict) -> subprocess.CompletedProcess
     )
 
 
-def run(project: Path, phase: str, event: dict) -> tuple[int, str, str]:
+def run(
+    project: Path, phase: str, event: dict, *, small_edit: str | None = None
+) -> tuple[int, str, str]:
     match phase:
         case "pre":
-            results = map(
-                lambda normalized: invoke(
-                    project, "require-ticket-branch.sh", normalized
-                ),
-                normalized_events(event),
+            normalized = normalized_events(event)
+            if small_edit is not None and (
+                len(normalized) != 1
+                or normalized[0]["tool_name"] not in {"Edit", "Write"}
+                or normalized[0]["tool_input"].get("file_path") != small_edit
+            ):
+                raise ValueError(
+                    "bounded edit does not match the normalized tool invocation"
+                )
+            results = tuple(
+                map(
+                    lambda item: invoke(
+                        project,
+                        "require-ticket-branch.sh",
+                        item,
+                        *(
+                            ("--small-edit", small_edit)
+                            if small_edit is not None
+                            else ()
+                        ),
+                    ),
+                    normalized,
+                )
             )
             failure = next(filter(lambda result: result.returncode != 0, results), None)
             match failure:
                 case None:
-                    return (0, "", "")
+                    return (
+                        0,
+                        "",
+                        "\n".join(
+                            filter(None, (result.stderr.strip() for result in results))
+                        ),
+                    )
                 case _:
                     return (
                         2,
@@ -105,11 +134,16 @@ def run(project: Path, phase: str, event: dict) -> tuple[int, str, str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=("pre", "post"))
+    parser.add_argument("--small-edit")
+    args = parser.parse_args()
     try:
         code, output, error = run(
             Path(os.environ.get("CODEX_PROJECT_ROOT") or os.getcwd()),
-            sys.argv[1],
+            args.phase,
             json.load(sys.stdin),
+            small_edit=args.small_edit,
         )
         sys.stdout.write(output)
         sys.stderr.write(error)

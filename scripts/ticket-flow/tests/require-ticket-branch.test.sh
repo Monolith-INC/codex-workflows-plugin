@@ -17,6 +17,20 @@ cmd() { printf '{"tool_name":"Bash","tool_input":{"command":"%s"}}' "$1"; }
 git init -q -b main "$repo"
 git -C "$repo" -c user.email=t@t -c user.name=t commit -q --allow-empty -m init
 
+mkdir -p "$repo/.codex-workflows"
+printf '%s\n' '{"schemaVersion":1,"branchTemplate":"{key}-{slug}","tracker":{"adapter":"local_tracker"},"scm":{"adapter":"github"}}' > "$repo/.codex-workflows/integrations.json"
+check blocked "custom convention branch requires ticket start" "$(cmd "git switch -c WORK-1-custom")"
+check blocked "custom convention direct branch requires ticket start" "$(cmd "git branch WORK-1-custom")"
+git -C "$repo" switch -q -c WORK-1-custom main
+check allowed "custom convention edit is accepted" "$(edit "$repo/a.txt")"
+git -C "$repo" config branch.WORK-1-custom.reviewed "$(git -C "$repo" rev-parse HEAD)"
+printf '%s\n' '{"schemaVersion":1,"branchTemplate":"{key}-{slug}","tracker":{"adapter":"local_tracker","ticketFlow":{"prTitleTemplate":"[{key}] {title}"}},"scm":{"adapter":"github"}}' > "$repo/.codex-workflows/integrations.json"
+check allowed "selected PR title is accepted" "$(cmd "gh pr create --title '[WORK-1] Change' --body x")"
+check blocked "old PR title fails selected convention" "$(cmd "gh pr create --title 'WORK-1: Change' --body x")"
+git -C "$repo" switch -q main
+git -C "$repo" branch -q -d WORK-1-custom
+rm -rf "$repo/.codex-workflows"
+
 check blocked "edit on main" "$(edit "$repo/a.txt")"
 check blocked "git commit on main" "$(cmd "git commit -m x")"
 check allowed "other bash on main" "$(cmd "git status")"

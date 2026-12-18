@@ -18,6 +18,73 @@ from scripts.integrations.contracts import IntegrationError
 from scripts.integrations.local_tracker import LOCAL_TRACKER_TOOLS, LocalTrackerStore
 
 _PROTOCOL_VERSION = "2024-11-05"
+_GRANT_ENV = "CWP_LOCAL_DELIVERY_GRANT"
+_SCOPE_TOOL = {
+    "name": "checkpoint_scope",
+    "description": "Read the local checkpoint destination.",
+    "inputSchema": {"type": "object", "properties": {}},
+}
+_WRITE_TOOL = {
+    "name": "commit_checkpoint",
+    "description": "Commit the granted delivery checkpoint.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["request"],
+        "properties": {"request": {"type": "object"}},
+    },
+}
+
+_DONE_READ_TOOL = {
+    "name": "read_done_action",
+    "description": "Read the durable Done action receipt.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["originalId", "operationId"],
+        "properties": {
+            "originalId": {"type": "string"},
+            "operationId": {"type": "string"},
+        },
+    },
+}
+_DONE_WRITE_TOOL = {
+    "name": "commit_done_action",
+    "description": "Commit the granted Done action.",
+    "inputSchema": {
+        "type": "object",
+        "required": ["request"],
+        "properties": {"request": {"type": "object"}},
+    },
+}
+
+
+def _done_grant(store: LocalTrackerStore) -> dict[str, Any] | None:
+    try:
+        value = json.loads(os.environ.get("CWP_LOCAL_DONE_ACTION_GRANT", ""))
+        if (
+            isinstance(value, dict)
+            and set(value) == {"destination", "request"}
+            and isinstance(value["request"], dict)
+            and value["destination"] == store.checkpoint_scope()["destination"]
+        ):
+            return value
+    except (ValueError, IntegrationError, KeyError, TypeError):
+        return None
+    return None
+
+
+def _grant(store: LocalTrackerStore) -> dict[str, Any] | None:
+    try:
+        value = json.loads(os.environ.get(_GRANT_ENV, ""))
+        if (
+            isinstance(value, dict)
+            and set(value) == {"destination", "request"}
+            and isinstance(value["request"], dict)
+            and value["destination"] == store.checkpoint_scope()["destination"]
+        ):
+            return value
+    except (ValueError, IntegrationError, KeyError, TypeError):
+        return None
+    return None
 
 
 def process_message(line: str, store: LocalTrackerStore) -> str:
@@ -37,7 +104,15 @@ def process_message(line: str, store: LocalTrackerStore) -> str:
                 "serverInfo": {"name": "local-tracker", "version": "1.0.0"},
             }
         elif method == "tools/list":
-            response["result"] = {"tools": LOCAL_TRACKER_TOOLS}
+            response["result"] = {
+                "tools": [
+                    *LOCAL_TRACKER_TOOLS,
+                    _SCOPE_TOOL,
+                    _DONE_READ_TOOL,
+                    *([_WRITE_TOOL] if _grant(store) is not None else []),
+                    *([_DONE_WRITE_TOOL] if _done_grant(store) is not None else []),
+                ]
+            }
         elif method == "tools/call":
             params = message.get("params") or {}
             result = handle_call(
@@ -67,6 +142,35 @@ def process_message(line: str, store: LocalTrackerStore) -> str:
 
 def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> Any:
     match name:
+        case "checkpoint_scope":
+            return store.checkpoint_scope()
+        case "read_done_action":
+            return store.read_done_action(args["originalId"], args["operationId"])
+        case "commit_done_action":
+            expected = {
+                "destination": store.checkpoint_scope()["destination"],
+                "request": args.get("request"),
+            }
+            if _done_grant(store) != expected:
+                raise IntegrationError(
+                    "unsupported_capability",
+                    "The Done action grant does not match this request.",
+                )
+            return store.commit_done_action(args["request"])
+        case "commit_checkpoint":
+            grant = _grant(store)
+            expected = {
+                "destination": store.checkpoint_scope()["destination"],
+                "request": args.get("request"),
+            }
+            if grant is None or json.dumps(grant, sort_keys=True) != json.dumps(
+                expected, sort_keys=True
+            ):
+                raise IntegrationError(
+                    "unsupported_capability",
+                    "The local delivery grant does not match this request.",
+                )
+            return store.commit_delivery(args["request"])
         case "get_work_item":
             return store.get_work_item(args["ref"])
         case "search_work_items":
@@ -77,7 +181,12 @@ def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> An
                 args["title"],
                 args.get("description", ""),
                 args.get("parentRef"),
+                args.get("requestKey"),
             )
+        case "update_work_item":
+            return store.update_work_item(args["ref"], args.get("changes"))
+        case "find_create_request":
+            return store.find_create_request(args.get("requestKey"))
         case "list_children":
             return store.list_children(args["ref"])
         case "transition_work_item":
@@ -107,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--root", default=".local-tracker")
+    parser.add_argument("--artifacts-lane", default="artifacts")
     parser.add_argument(
         "--storage-format", choices=("json", "markdown"), default="json"
     )
@@ -178,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
             "root": args.root,
             "readOnly": bool(args.import_manifest and not args.import_apply_digest),
             "lanes": json.loads(args.lanes) if args.lanes else None,
+            "artifactsLane": args.artifacts_lane,
             "storageFormat": args.storage_format,
             "toolkitExecutable": str(args.toolkit_executable or ""),
         }

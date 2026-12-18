@@ -55,6 +55,7 @@ _BRANCH_PRESETS = (
     ("{key}-{slug}", "key-slug"),
     ("{user}/{category}/{key}-{slug}", "user/category/key-slug"),
     ("other", "Enter a custom convention"),
+    ("disabled", "Use branches without a naming convention"),
 )
 
 
@@ -69,10 +70,21 @@ class WizardAnswers:
     tracker_scope: str = ""
     local_tracker_storage: str = "committed"
     local_tracker_format: str = "json"
+    reset_local_format: bool = False
     local_tracker_root: str = ".local-tracker"
     toolkit_executable: str = ""
     local_tracker_lanes: dict | None = None
     branch_template: str = "{category}/{key}-{slug}"
+    pr_title_template: str | None = None
+    no_pr_title_convention: bool = False
+    branch_mode: str = "block"
+    pr_title_mode: str = "block"
+    ticket_flow_enabled: bool = False
+    scope_mode: str = "block"
+    one_ticket_mode: str = "block"
+    small_edit: dict | None = None
+    share_associations: bool | None = None
+    association_repository: str | None = None
     confirmed_mappings: dict | None = None
 
 
@@ -252,6 +264,15 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
             raise SystemExit("Cancelled.")
         return WizardAnswers(dest=dest, uninstall=True, keep_runtime=keep_runtime)
 
+    from scripts.integrations.config import config_path, load_config
+
+    previous_path = config_path(dest)
+    previous = (
+        load_config(dest)
+        if previous_path.is_file()
+        or previous_path.with_name(previous_path.name + ".last-good").is_file()
+        else None
+    )
     target = _ask_choice(
         io,
         "Which agent host(s) should receive hooks?",
@@ -263,14 +284,18 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
         io,
         "Which tracker should workflow operations use?",
         list(_TRACKER_CHOICES),
-        default="linear",
+        default=(
+            str(previous.tracker.get("adapter")) if previous is not None else "linear"
+        ),
     )
-    tracker_scope = ""
-    local_tracker_storage = "committed"
-    local_tracker_format = "json"
-    local_tracker_root = ".local-tracker"
-    toolkit_executable = ""
-    local_tracker_lanes = None
+    same_tracker = previous is not None and previous.tracker.get("adapter") == tracker
+    prior_tracker = previous.tracker if same_tracker else {}
+    tracker_scope = str(prior_tracker.get("scope", ""))
+    local_tracker_storage = str(prior_tracker.get("storagePolicy", "committed"))
+    local_tracker_format = str(prior_tracker.get("storageFormat", "json"))
+    local_tracker_root = str(prior_tracker.get("root", ".local-tracker"))
+    toolkit_executable = str(prior_tracker.get("toolkitExecutable", ""))
+    local_tracker_lanes = prior_tracker.get("lanes")
     if tracker == "local_tracker":
         local_tracker_storage = _ask_choice(
             io,
@@ -279,13 +304,13 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
                 ("committed", "Commit records with the project (recommended)"),
                 ("ignored", "Keep records local to this checkout"),
             ],
-            default="committed",
+            default=local_tracker_storage,
         )
         local_tracker_format = _ask_choice(
             io,
             "Which local tracker format?",
             [("json", "JSON (default)"), ("markdown", "Markdown (opt in)")],
-            default="json",
+            default=local_tracker_format,
         )
         if local_tracker_format == "markdown":
             from scripts.installer.bootstrap import (
@@ -294,13 +319,17 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
             )
 
             local_tracker_root = _ask(
-                io, "Project-relative board root", default=".local-tracker"
+                io, "Project-relative board root", default=local_tracker_root
             )
             toolkit_executable = _ask(
-                io, "Absolute Agile Backlog Toolkit executable path", default=""
+                io,
+                "Absolute Agile Backlog Toolkit executable path",
+                default=toolkit_executable,
             )
             lanes_text = _ask(
-                io, "Lane mapping as JSON", default=json.dumps(DEFAULT_MARKDOWN_LANES)
+                io,
+                "Lane mapping as JSON",
+                default=json.dumps(local_tracker_lanes or DEFAULT_MARKDOWN_LANES),
             )
             try:
                 local_tracker_lanes = json.loads(lanes_text)
@@ -322,20 +351,33 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
         tracker_scope = _ask(
             io,
             "Tracker workspace/project/team scope (optional; use auto to discover)",
-            default="auto",
+            default=tracker_scope or "auto",
         )
     scm = _ask_choice(
         io,
         "Which SCM should handle pull requests?",
         list(_SCM_CHOICES),
-        default="github",
+        default=(
+            str(previous.scm.get("adapter")) if previous is not None else "github"
+        ),
     )
     branch_template = _ask_choice(
         io,
         "Choose the branch naming convention",
-        list(_BRANCH_PRESETS),
-        default=_BRANCH_PRESETS[0][0],
+        (
+            [("keep", f"Keep {previous.branch_template or 'no convention'}")]
+            if previous is not None
+            else []
+        )
+        + list(_BRANCH_PRESETS),
+        default="keep" if previous is not None else _BRANCH_PRESETS[0][0],
     )
+    branch_template = {
+        "keep": previous.branch_template
+        if previous is not None
+        else _BRANCH_PRESETS[0][0],
+        "disabled": "",
+    }.get(branch_template, branch_template)
     if branch_template == "other":
         branch_template = _ask(
             io,
@@ -343,9 +385,138 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
             default="{category}/{key}-{slug}",
         )
 
+    prior_policy = prior_tracker.get("ticketFlow", {})
+    ticket_flow_enabled = _ask_yes_no(
+        io,
+        "Enable ticket-flow branch and pull request safeguards?",
+        default=prior_policy.get("enabled", False),
+    )
+    scope_mode = _ask_choice(
+        io,
+        "When a change exceeds the approved scope",
+        [
+            ("block", "Block until the scope is approved"),
+            ("warn", "Warn and offer scope review"),
+        ],
+        default=prior_policy.get("scopeMode", "block"),
+    )
+    one_ticket_mode = _ask_choice(
+        io,
+        "When another ticket is unfinished",
+        [
+            ("block", "Block until it is finished"),
+            ("warn", "Warn and preserve its session"),
+        ],
+        default=prior_policy.get("oneTicketMode", "block"),
+    )
+    share_associations = _ask_yes_no(
+        io,
+        "Share verified ticket associations through the configured Git remote?",
+        default=prior_policy.get("shareAssociations", False),
+    )
+    association_repository = None
+    if share_associations:
+        from scripts.integrations.config import valid_association_repository
+
+        association_repository = _ask(
+            io,
+            "Shared repository identity",
+            default=prior_policy.get("associationRepository", ""),
+        )
+        if not valid_association_repository(association_repository):
+            raise SystemExit("Shared associations require a valid repository identity.")
+    prior_small = prior_policy.get("smallEdit", {"mode": "block"})
+    small_mode = _ask_choice(
+        io,
+        "Small edits without a ticket",
+        [
+            ("block", "Require a ticket"),
+            ("allow", "Allow one bounded edit in selected paths"),
+        ],
+        default=prior_small.get("mode", "block"),
+    )
+    small_edit = {"mode": "block"}
+    if small_mode == "allow":
+        byte_text = _ask(
+            io,
+            "Maximum patch size in bytes (1–8192)",
+            default=str(prior_small.get("maxBytes", 4096)),
+        )
+        paths_text = _ask(
+            io,
+            "Allowed project-relative paths (JSON array)",
+            default=json.dumps(prior_small.get("paths", [])),
+        )
+        try:
+            paths = json.loads(paths_text)
+        except json.JSONDecodeError as error:
+            raise SystemExit(
+                "Allowed paths must be a JSON array of project-relative paths."
+            ) from error
+        if (
+            not byte_text.isdecimal()
+            or not 1 <= int(byte_text) <= 8192
+            or not isinstance(paths, list)
+            or not paths
+            or any(
+                not isinstance(path, str)
+                or not path
+                or Path(path).is_absolute()
+                or ".." in Path(path).parts
+                or Path(path) == Path(".")
+                for path in paths
+            )
+        ):
+            raise SystemExit(
+                "Small edits require a byte limit from 1 to 8192 and project-relative paths."
+            )
+        small_edit = {"mode": "allow", "maxBytes": int(byte_text), "paths": paths}
+    pr_title_choice = _ask_choice(
+        io,
+        "Choose the pull request title convention",
+        (
+            [("keep", "Keep the existing convention")]
+            if previous is not None and same_tracker
+            else []
+        )
+        + [
+            ("default", "Start with the ticket key"),
+            ("bracketed", "[KEY] Title"),
+            ("custom", "Enter a custom convention"),
+            ("disabled", "Use titles without a naming convention"),
+        ],
+        default="keep" if previous is not None and same_tracker else "default",
+    )
+    pr_title_template = (
+        "[{key}] {title}"
+        if pr_title_choice == "bracketed"
+        else _ask(
+            io,
+            "PR title template (must contain {key} and {title})",
+            default="{key}: {title}",
+        )
+        if pr_title_choice == "custom"
+        else None
+        if pr_title_choice in ("keep", "disabled")
+        else ""
+    )
+    naming_actions = [("block", "Block"), ("warn", "Warn and continue")]
+    branch_mode = _ask_choice(
+        io,
+        "When a branch name differs from the selected convention",
+        naming_actions,
+        default=prior_policy.get("branchMode", "block"),
+    )
+    pr_title_mode = _ask_choice(
+        io,
+        "When a pull request title differs from the selected convention",
+        naming_actions,
+        default=prior_policy.get("prTitleMode", "block"),
+    )
+
     from scripts.integrations.discovery import mapping_presets
 
-    presets = mapping_presets(tracker)
+    presets = prior_tracker.get("mappings") or mapping_presets(tracker)
     _print(io, "")
     _print(io, "Proposed logical mappings (kinds / states):")
     for key, value in (presets.get("kinds") or {}).items():
@@ -364,7 +535,32 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
     _print(io, f"  Target : {target}")
     _print(io, f"  Tracker: {tracker} ({tracker_scope or 'auto'})")
     _print(io, f"  SCM    : {scm}")
-    _print(io, f"  Branch : {branch_template}")
+    _print(io, f"  Branch : {branch_template or 'No naming convention'}")
+    _print(io, f"  Branch naming safeguard: {branch_mode}")
+    _print(
+        io,
+        f"  Ticket-flow safeguards: {'enabled' if ticket_flow_enabled else 'disabled'}",
+    )
+    _print(io, f"  Scope safeguard: {scope_mode}")
+    _print(io, f"  One-ticket safeguard: {one_ticket_mode}")
+    _print(
+        io, f"  Shared associations: {'enabled' if share_associations else 'disabled'}"
+    )
+    if association_repository:
+        _print(io, f"  Repository identity: {association_repository}")
+    _print(io, f"  Small edits: {json.dumps(small_edit, sort_keys=True)}")
+    displayed_title = {
+        "keep": prior_policy.get("prTitleTemplate"),
+        "disabled": "",
+        "default": None,
+    }.get(pr_title_choice, pr_title_template)
+    title_description = (
+        "Starts with the ticket key"
+        if displayed_title is None
+        else displayed_title or "No naming convention"
+    )
+    _print(io, f"  PR title: {title_description}")
+    _print(io, f"  PR title naming safeguard: {pr_title_mode}")
     if not _ask_yes_no(io, "Proceed with installation?", default=True):
         raise SystemExit("Cancelled.")
     return WizardAnswers(
@@ -375,10 +571,24 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
         tracker_scope=tracker_scope,
         local_tracker_storage=local_tracker_storage,
         local_tracker_format=local_tracker_format,
+        reset_local_format=(
+            same_tracker
+            and prior_tracker.get("storageFormat", "json") != local_tracker_format
+        ),
         local_tracker_root=local_tracker_root,
         toolkit_executable=toolkit_executable,
         local_tracker_lanes=local_tracker_lanes,
         branch_template=branch_template,
+        pr_title_template=pr_title_template,
+        no_pr_title_convention=pr_title_choice == "disabled",
+        branch_mode=branch_mode,
+        pr_title_mode=pr_title_mode,
+        ticket_flow_enabled=ticket_flow_enabled,
+        scope_mode=scope_mode,
+        one_ticket_mode=one_ticket_mode,
+        small_edit=small_edit,
+        share_associations=share_associations,
+        association_repository=association_repository,
         confirmed_mappings=presets,
     )
 
@@ -407,12 +617,44 @@ def run_bootstrap(
                 answers.tracker,
                 "--scm",
                 answers.scm,
-                "--branch-template",
-                answers.branch_template,
+                "--branch-mode",
+                answers.branch_mode,
+                "--pr-title-mode",
+                answers.pr_title_mode,
             ]
         )
+        argv.extend(
+            ["--branch-template", answers.branch_template]
+            if answers.branch_template
+            else ["--no-branch-convention"]
+        )
+        if answers.no_pr_title_convention:
+            argv.append("--no-pr-title-convention")
+        if answers.pr_title_template is not None:
+            argv.extend(["--pr-title-template", answers.pr_title_template])
+        argv.append(
+            "--enable-ticket-flow"
+            if answers.ticket_flow_enabled
+            else "--disable-ticket-flow"
+        )
+        argv.extend(["--scope-mode", answers.scope_mode])
+        argv.extend(["--one-ticket-mode", answers.one_ticket_mode])
+        if answers.small_edit is not None:
+            argv.extend(
+                ["--small-edit-policy", json.dumps(answers.small_edit, sort_keys=True)]
+            )
+        if answers.share_associations is not None:
+            argv.append(
+                "--share-associations"
+                if answers.share_associations
+                else "--local-associations"
+            )
+        if answers.association_repository is not None:
+            argv.extend(["--association-repository", answers.association_repository])
         if answers.tracker == "local_tracker":
             argv.extend(["--local-tracker-storage", answers.local_tracker_storage])
+            if answers.local_tracker_format == "json" and answers.reset_local_format:
+                argv.extend(["--local-tracker-format", "json"])
             if answers.local_tracker_format == "markdown":
                 argv.extend(
                     [

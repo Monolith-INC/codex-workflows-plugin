@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ticket-flow.py"
@@ -127,6 +128,266 @@ else:
         self.git(self.repo, "worktree", "add", "-q", str(other), "main")
         self.assertIn(A, self.flow("start", B, cwd=other, code=2))
 
+    def test_warn_mode_preserves_each_ticket_and_pause_checkpoint(self):
+        config = {
+            "schemaVersion": 1,
+            "branchTemplate": "{category}/{key}-{slug}",
+            "tracker": {
+                "adapter": "local_tracker",
+                "ticketFlow": {"enabled": False, "oneTicketMode": "warn"},
+            },
+            "scm": {"adapter": "github"},
+        }
+        directory = self.repo / ".codex-workflows"
+        directory.mkdir()
+        (directory / "integrations.json").write_text(json.dumps(config))
+        (self.repo / ".git" / "info" / "exclude").write_text("/.codex-workflows/\n")
+        self.flow("start", A)
+        self.commit(self.repo, "first ticket work")
+        self.open_prs.write_text(
+            json.dumps([{"headRefName": A, "url": "https://example.invalid/pr/1"}])
+        )
+        self.flow("pause", "--next", "Resume first")
+        self.git(self.repo, "switch", "-q", "main")
+        self.assertIn("Warning:", self.flow("start", B))
+        self.flow("pause", "--next", "Resume second")
+        self.git(self.repo, "switch", "-q", A)
+        self.assertIn("Resume first", self.flow("resume"))
+        self.assertEqual(self.flow("key").strip(), "WORK-1")
+        self.git(self.repo, "switch", "-q", B)
+        self.assertIn("Resume second", self.flow("resume"))
+        self.assertEqual(self.flow("key").strip(), "WORK-2")
+        self.git(self.repo, "config", "workflow.ticketFlowRecords", "{invalid")
+        self.git(self.repo, "switch", "-q", A)
+        self.flow("resume", code=2)
+        self.assertEqual(
+            self.git(self.repo, "config", "workflow.ticketFlowRecords"), "{invalid"
+        )
+
+    def test_block_mode_resumes_its_own_archived_pause_without_reviving_it(self):
+        _, config, settings = self.configured_local_tracker()
+        config["tracker"]["ticketFlow"] = {"enabled": False, "oneTicketMode": "warn"}
+        settings.write_text(json.dumps(config))
+        self.flow("start", A)
+        self.flow("pause", "--next", "First paused ticket")
+        self.git(self.repo, "switch", "-q", "main")
+        self.flow("start", B)
+        self.flow("pause", "--next", "Second paused ticket")
+        config["tracker"]["ticketFlow"]["oneTicketMode"] = "block"
+        backup = settings.with_name(settings.name + ".last-good")
+        settings.rename(settings.with_name("removed.json"))
+        backup.rename(backup.with_name("removed.last-good"))
+        self.git(self.repo, "switch", "-q", A)
+        self.assertIn(f"Finish {B}", self.flow("resume", code=2))
+        self.assertIn("paused", self.flow("guard", A, code=2))
+
+        self.git(self.repo, "config", "workflow.ticketFlow", "null")
+        self.assertIn("First paused ticket", self.flow("resume"))
+        settings.write_text(json.dumps(config))
+        self.git(self.repo, "switch", "-q", B)
+        self.git(self.repo, "config", "workflow.ticketFlow", "null")
+        self.assertIn("Second paused ticket", self.flow("resume"))
+
+        records = json.loads(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlowPauseRecords")
+        )
+        self.assertEqual(records[A]["status"], "resumed")
+        self.assertEqual(records[B]["status"], "resumed")
+        self.git(self.repo, "config", "workflow.ticketFlow", "null")
+        self.git(self.repo, "switch", "-q", A)
+        self.commit(self.repo, "Work after the pause was resolved")
+        self.assertIn("Active ticket branch", self.flow("resume"))
+
+    def test_start_and_resume_respect_key_slug_convention(self):
+        config = {
+            "schemaVersion": 1,
+            "branchTemplate": "{key}-{slug}",
+            "tracker": {"adapter": "local_tracker"},
+            "scm": {"adapter": "github"},
+        }
+        directory = self.repo / ".codex-workflows"
+        directory.mkdir()
+        (directory / "integrations.json").write_text(json.dumps(config))
+        (self.repo / ".git" / "info" / "exclude").write_text("/.codex-workflows/\n")
+        self.flow("start", "WORK-1-first")
+        self.assertEqual(self.flow("key").strip(), "WORK-1")
+        self.assertIn("WORK-1-first", self.flow("resume"))
+
+    def test_existing_paused_branch_keeps_its_primary_key_after_convention_changes(
+        self,
+    ):
+        config = {
+            "schemaVersion": 1,
+            "branchTemplate": "{key}-{slug}",
+            "tracker": {"adapter": "local_tracker"},
+            "scm": {"adapter": "github"},
+        }
+        directory = self.repo / ".codex-workflows"
+        directory.mkdir()
+        path = directory / "integrations.json"
+        path.write_text(json.dumps(config))
+        (self.repo / ".git" / "info" / "exclude").write_text("/.codex-workflows/\n")
+        self.flow("start", "WORK-1-first")
+        self.flow("pause", "--next", "Review convention")
+        path.write_text(
+            json.dumps({**config, "branchTemplate": "{user}/{category}/{key}-{slug}"})
+        )
+        self.assertEqual(self.flow("branch-key", "WORK-1-first").strip(), "WORK-1")
+        self.assertIn("Review convention", self.flow("resume"))
+        self.assertEqual(self.flow("key").strip(), "WORK-1")
+
+    def test_start_and_resume_respect_user_category_convention(self):
+        config = {
+            "schemaVersion": 1,
+            "branchTemplate": "{user}/{category}/{key}-{slug}",
+            "tracker": {"adapter": "local_tracker"},
+            "scm": {"adapter": "github"},
+        }
+        directory = self.repo / ".codex-workflows"
+        directory.mkdir()
+        (directory / "integrations.json").write_text(json.dumps(config))
+        (self.repo / ".git" / "info" / "exclude").write_text("/.codex-workflows/\n")
+        self.flow("start", "alice/feature/WORK-1-first")
+        self.assertEqual(self.flow("key").strip(), "WORK-1")
+        self.assertIn("alice/feature/WORK-1-first", self.flow("resume"))
+
+    def test_pause_preserves_index_and_work_and_refuses_a_second_start(self):
+        self.flow("start", A)
+        note = self.repo / "mixed.txt"
+        note.write_bytes(b"staged")
+        self.git(self.repo, "add", "mixed.txt")
+        note.write_bytes(b"unstaged")
+        (self.repo / "untracked.txt").write_bytes(b"not staged")
+        before = self.git(self.repo, "status", "--porcelain")
+        self.flow("pause", "--next", "Review notes", "--verification", "One pass")
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), before)
+        self.assertEqual(self.git(self.repo, "show", ":mixed.txt"), "staged")
+        self.assertEqual(note.read_bytes(), b"unstaged")
+        self.assertEqual((self.repo / "untracked.txt").read_bytes(), b"not staged")
+        self.assertIn("paused", self.flow("guard", A, code=2))
+        self.assertIn("paused", self.flow("start", B, code=2))
+        checkpoint = json.loads(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlowPause")
+        )
+        self.assertEqual(checkpoint["inventory"], ["AM mixed.txt", "?? untracked.txt"])
+        self.assertEqual(checkpoint["verification"], "One pass")
+        self.assertIn("Review notes", self.flow("resume"))
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), A)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), before)
+        self.flow("guard", A)
+
+    def test_pause_preserves_association_and_rejects_a_changed_claim(self):
+        store, _, _ = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Feature", "")
+        name = f"feature/{feature.key}-example"
+        self.flow("start", name)
+        registry = json.loads(
+            self.git(self.repo, "config", "--get", "workflow.ticketAssociations")
+        )
+        self.flow("pause", "--next", "Review association")
+        checkpoint = json.loads(
+            self.git(self.repo, "config", "workflow.ticketFlowPause")
+        )
+        self.assertEqual(checkpoint["associations"], registry["associations"])
+        self.flow("resume")
+        self.flow("pause", "--next", "Review association")
+        registry["associations"][0]["primary"]["item"] = "WORK-9"
+        self.git(
+            self.repo, "config", "workflow.ticketAssociations", json.dumps(registry)
+        )
+        self.assertIn("association changed", self.flow("resume", code=2))
+        checkpoint = json.loads(
+            self.git(self.repo, "config", "workflow.ticketFlowPause")
+        )
+        self.assertEqual(checkpoint["status"], "paused")
+
+    def start_pause_child(self):
+        store, config, settings = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Paused feature", "")
+        child = store.create_work_item("user_story", "Paused child", "", feature.id)
+        name = f"feature/{feature.key}-example"
+        self.flow("start", name, "--ticket", child.key)
+        return child, name, config, settings
+
+    def test_resume_paused_child_from_checkpoint_preserves_index_and_work(self):
+        child, name, _, _ = self.start_pause_child()
+        mixed = self.repo / "mixed.txt"
+        mixed.write_bytes(b"staged bytes")
+        self.git(self.repo, "add", "mixed.txt")
+        mixed.write_bytes(b"unstaged bytes")
+        untracked = self.repo / "untracked.txt"
+        untracked.write_bytes(b"untracked bytes")
+        self.flow("pause", "--next", "Review notes", "--verification", "One pass")
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        changed = self.git(
+            self.repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "changed tip"
+        )
+        self.git(self.repo, "update-ref", "HEAD", changed)
+        index = (self.repo / ".git" / "index").read_bytes()
+        self.assertIn(changed, self.flow("resume", code=2))
+        self.assertIn("Review notes", self.flow("resume", "--accept-tip", changed))
+        self.assertEqual(self.flow("key").strip(), child.key)
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), name)
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), changed)
+        self.assertEqual(self.git(self.repo, "show", ":mixed.txt"), "staged bytes")
+        self.assertEqual(mixed.read_bytes(), b"unstaged bytes")
+        self.assertEqual(untracked.read_bytes(), b"untracked bytes")
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        checkpoint = json.loads(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlowPause")
+        )
+        self.assertEqual(checkpoint["resumed_tip"], changed)
+        self.assertEqual(checkpoint["verification"], "One pass")
+        self.assertEqual(checkpoint["session"], child.key)
+        self.assertEqual(checkpoint["inventory"], ["AM mixed.txt", "?? untracked.txt"])
+
+    def test_resume_paused_child_blocks_missing_setup_outage_and_scope_switch(self):
+        child, _, config, settings = self.start_pause_child()
+        self.flow("pause", "--next", "Continue child work")
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        checkpoint_key = "workflow.ticketFlowPause"
+        before = self.git(self.repo, "config", "--get", checkpoint_key)
+        backup = settings.with_name(settings.name + ".last-good")
+        known_good = backup.read_bytes()
+        settings.rename(settings.with_name("removed.json"))
+        backup.rename(backup.with_name("removed.last-good"))
+
+        def assert_pending(message):
+            self.assertIn(message, self.flow("resume", code=2))
+            self.assertEqual(
+                self.git(self.repo, "config", "--get", checkpoint_key), before
+            )
+            self.assertEqual(
+                self.git(self.repo, "config", "--get", "workflow.ticketFlow"), "null"
+            )
+            self.assertIn("paused", self.flow("start", B, code=2))
+
+        assert_pending("Integration setup is missing")
+        config["tracker"]["connection"]["command"] = "fixture-tracker-outage"
+        settings.write_text(json.dumps(config))
+        assert_pending("Retry or repair")
+        config["tracker"]["scope"] = "different-tracker"
+        settings.write_text(json.dumps(config))
+        assert_pending("configured tracker differs")
+
+        settings.write_text("{invalid")
+        backup.write_bytes(known_good)
+        self.assertIn("Continue child work", self.flow("resume"))
+        self.assertEqual(settings.read_bytes(), known_good)
+        self.assertEqual(self.flow("key").strip(), child.key)
+
+    def test_resume_requires_the_exact_changed_tip_when_paused(self):
+        self.flow("start", A)
+        self.flow("pause", "--next", "Review tip")
+        changed = self.commit(self.repo, "approved checkpoint")
+        self.assertIn(changed, self.flow("resume", code=2))
+        self.flow("resume", "--accept-tip", "0" * len(changed), code=2)
+        self.assertIn("Review tip", self.flow("resume", "--accept-tip", changed))
+        checkpoint = json.loads(
+            self.git(self.repo, "config", "--get", "workflow.ticketFlowPause")
+        )
+        self.assertEqual(checkpoint["resumed_tip"], changed)
+
     def test_corrupt_active_binding_recovers_without_losing_the_invalid_value(self):
         self.flow("start", A)
         original = self.git(self.repo, "config", "--get", "workflow.ticketFlow")
@@ -218,10 +479,14 @@ else:
 
     def test_combined_delivery_requires_current_source_and_merged_main_evidence(self):
         self.git(self.repo, "switch", "-c", A)
+        (self.repo / "delivered.txt").write_text("reviewed change\n")
+        self.git(self.repo, "add", "delivered.txt")
         tip = self.commit(self.repo, "source work")
         self.git(self.repo, "switch", "-c", "combined")
         head = self.commit(self.repo, "later reviewed work")
         self.git(self.repo, "switch", "main")
+        (self.writer / "delivered.txt").write_text("reviewed change\n")
+        self.git(self.writer, "add", "delivered.txt")
         merge = self.commit(self.writer, "combined delivery")
         self.git(self.writer, "push", "-q", str(self.remote), "main")
         self.git(self.repo, "fetch", "-q", "origin")
@@ -268,7 +533,144 @@ else:
         self.source_pr.write_text(json.dumps({**source, "headRefOid": "a" * 40}))
         self.assertIn(A, self.flow("start", B, code=2))
         self.source_pr.write_text(json.dumps(source))
+        (self.writer / "delivered.txt").write_text("reverted change\n")
+        self.git(self.writer, "add", "delivered.txt")
+        self.commit(self.writer, "revert delivered change")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.assertIn(A, self.flow("start", B, code=2))
+        (self.writer / "delivered.txt").write_text("reviewed change\n")
+        self.git(self.writer, "add", "delivered.txt")
+        self.commit(self.writer, "restore delivered change")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.git(self.repo, "fetch", "-q", "origin")
         self.flow("start", B)
+
+    def test_alternate_closeout_rechecks_the_reviewed_change_before_finish(self):
+        self.flow("start", A)
+        (self.repo / "delivered.txt").write_text("reviewed change\n")
+        self.git(self.repo, "add", "delivered.txt")
+        tip = self.commit(self.repo, "reviewed source")
+        self.git(self.repo, "switch", "-c", "combined")
+        head = self.commit(self.repo, "combined review")
+        self.git(self.repo, "switch", A)
+        (self.writer / "delivered.txt").write_text("reviewed change\n")
+        self.git(self.writer, "add", "delivered.txt")
+        merge = self.commit(self.writer, "combined landing")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.source_pr.write_text(
+            json.dumps(
+                {
+                    "state": "CLOSED",
+                    "baseRefName": "main",
+                    "isCrossRepository": False,
+                    "headRefName": A,
+                    "headRefOid": tip,
+                }
+            )
+        )
+        self.delivery_pr.write_text(
+            json.dumps(
+                {
+                    "state": "MERGED",
+                    "baseRefName": "main",
+                    "isCrossRepository": False,
+                    "headRefName": "combined",
+                    "headRefOid": head,
+                    "mergeCommit": {"oid": merge},
+                }
+            )
+        )
+        self.flow(
+            "record-combined",
+            A,
+            "--source-pr",
+            "83",
+            "--delivery-pr",
+            "84",
+            "--reviewed-source",
+            tip,
+            "--reviewed-delivery",
+            head,
+        )
+        self.assertIn("Verified PR #84", self.flow("closeout", "84"))
+        saved = json.loads(
+            self.git(self.repo, "config", "--local", "--get", "workflow.ticketFlow")
+        )
+        self.assertEqual(saved["tip"], tip)
+        self.assertEqual(saved["reviewed_delivery_head"], head)
+        proof = json.loads(self.flow("read-github-landing", "84"))
+        self.assertEqual(proof["ticketBranch"], A)
+        self.assertEqual(
+            proof["pullRequest"], {"id": "84", "sourceRef": "refs/heads/combined"}
+        )
+        (self.writer / "delivered.txt").write_text("reverted change\n")
+        self.git(self.writer, "add", "delivered.txt")
+        self.commit(self.writer, "revert change")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.assertIn(
+            "no longer contains", self.flow("read-github-landing", "84", code=2)
+        )
+        self.assertIn(
+            "no longer contains", self.flow("finish", "--done", "WORK-1", code=2)
+        )
+        (self.writer / "delivered.txt").write_text("reviewed change\n")
+        self.git(self.writer, "add", "delivered.txt")
+        self.commit(self.writer, "restore change")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.assertIn("WORK-1 closed", self.flow("finish", "--done", "WORK-1"))
+
+    def review_two_changes(self):
+        self.flow("start", A)
+        (self.repo / "first.txt").write_text("one\n")
+        self.git(self.repo, "add", "first.txt")
+        self.commit(self.repo, "first reviewed change")
+        (self.repo / "second.txt").write_text("two\n")
+        self.git(self.repo, "add", "second.txt")
+        return self.commit(self.repo, "second reviewed change")
+
+    def test_read_only_github_landing_uses_the_exact_saved_squash(self):
+        tip = self.review_two_changes()
+        base = self.git(self.writer, "rev-parse", "HEAD")
+        (self.writer / "first.txt").write_text("one\n")
+        (self.writer / "second.txt").write_text("two\n")
+        self.git(self.writer, "add", "first.txt", "second.txt")
+        merge = self.commit(self.writer, "both changes squashed together")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.record_pr("MERGED", tip, merge)
+        self.flow("closeout", "7")
+        saved = self.git(self.repo, "config", "--local", "--get", "workflow.ticketFlow")
+        proof = json.loads(self.flow("read-github-landing", "7"))
+        self.assertEqual(proof["baseSha"], base)
+        self.assertEqual(proof["reviewedSha"], tip)
+        self.assertEqual(proof["landedSha"], merge)
+        self.assertEqual(
+            saved,
+            self.git(self.repo, "config", "--local", "--get", "workflow.ticketFlow"),
+        )
+        self.assertIn("exact merged PR", self.flow("read-github-landing", "8", code=2))
+        self.commit(self.writer, "unrelated source update")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.assertIn("git fetch origin", self.flow("read-github-landing", "7", code=2))
+        self.git(self.repo, "fetch", "-q", "origin")
+        self.assertEqual(json.loads(self.flow("read-github-landing", "7")), proof)
+
+    def test_read_only_github_landing_rejects_ambiguous_rebase_base(self):
+        tip = self.review_two_changes()
+        (self.writer / "first.txt").write_text("one\n")
+        self.git(self.writer, "add", "first.txt")
+        self.commit(self.writer, "first change replayed separately")
+        (self.writer / "second.txt").write_text("two\n")
+        self.git(self.writer, "add", "second.txt")
+        merge = self.commit(self.writer, "second change replayed separately")
+        self.git(self.writer, "push", "-q", str(self.remote), "main")
+        self.record_pr("MERGED", tip, merge)
+        self.flow("closeout", "7")
+        self.assertIn(
+            "exact landing base", self.flow("read-github-landing", "7", code=2)
+        )
 
     def test_start_resumes_existing_remote_branch_instead_of_replacing_its_base(self):
         self.git(self.writer, "switch", "-c", A)
@@ -276,6 +678,382 @@ else:
         self.git(self.writer, "push", "-q", str(self.remote), A)
         self.assertIn("already exists on origin", self.flow("start", A, code=2))
         self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+
+    def test_finish_requires_the_original_scoped_ticket_to_read_back_done(self):
+        spec = importlib.util.spec_from_file_location("workflow_finish_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        from integrations.contracts import LogicalState
+
+        identity = module.Identity("local_tracker", "fixture", "item-1")
+        record = {
+            "primary": {
+                "tracker": "local_tracker",
+                "scope": "fixture",
+                "item": "item-1",
+            },
+            "related": [],
+        }
+        ticket = module.Ticket(A)
+        item = SimpleNamespace(id="item-1", state=LogicalState.IN_PROGRESS)
+        with (
+            patch.object(
+                module, "association_options", return_value=({}, {"enabled": True})
+            ),
+            patch.object(module, "branch_associations", return_value=[record]),
+            patch.object(module, "tracker_identity", return_value=identity),
+            patch("integrations.adapters.tracker_adapter", return_value=object()),
+            patch(
+                "policy.parent_completion.check_parent_completion",
+                return_value=SimpleNamespace(is_denied=lambda: False),
+            ),
+            patch(
+                "integrations.tracker_bindings.read_tracker_item", return_value=item
+            ) as read,
+        ):
+            with self.assertRaisesRegex(module.Refusal, "Read back WORK-1 as Done"):
+                module.verify_tracker_done(self.repo, ticket)
+            read.return_value = SimpleNamespace(id="item-1", state=LogicalState.DONE)
+            module.verify_tracker_done(self.repo, ticket)
+            read.return_value = SimpleNamespace(id="other", state=LogicalState.DONE)
+            with self.assertRaisesRegex(module.Refusal, "Read back WORK-1 as Done"):
+                module.verify_tracker_done(self.repo, ticket)
+        with (
+            patch.object(module, "association_options", return_value=({}, {})),
+            patch.object(module, "branch_associations", return_value=[record]),
+            self.assertRaisesRegex(module.Refusal, "Restore the saved tracker"),
+        ):
+            module.verify_tracker_done(self.repo, ticket)
+        with (
+            patch.object(
+                module, "association_options", return_value=({}, {"enabled": True})
+            ),
+            patch.object(module, "branch_associations", return_value=[]),
+            patch.object(module, "tracker_identity", return_value=identity),
+            self.assertRaisesRegex(module.Refusal, "saved scoped association"),
+        ):
+            module.verify_tracker_done(self.repo, ticket)
+
+    def test_receipt_verifier_requires_matching_ticket_and_both_scopes(self):
+        spec = importlib.util.spec_from_file_location("workflow_receipt_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        identity = module.Identity("local_tracker", "fixture", "item-1")
+        ticket = module.Ticket(A, merge="b" * 40, tip="a" * 40)
+        verifier = {
+            "command": "/usr/bin/node",
+            "args": ["cli.js", "project", "verify-delivery"],
+            "associationTracker": "local_tracker",
+            "associationScope": "fixture",
+            "provider": "local",
+            "scope": "/fixture",
+        }
+        result = {
+            "ok": True,
+            "value": {
+                "kind": "delivery-verified",
+                "id": "item-1",
+                "receiptRevision": "sha256:" + "a" * 64,
+                "inputDigest": "sha256:" + "e" * 64,
+                "provider": "local",
+                "scope": "/fixture",
+                "reviewedSha": "a" * 40,
+                "landedSha": "b" * 40,
+            },
+        }
+        with patch.object(
+            module, "run", return_value=SimpleNamespace(stdout=json.dumps(result))
+        ) as invoke:
+            module.verify_delivery_receipt(
+                self.repo, ticket, identity, {"receiptVerifier": verifier}
+            )
+            self.assertEqual(invoke.call_args.args[-2:], ("--id", "item-1"))
+            module.verify_delivery_receipt(
+                self.repo,
+                ticket,
+                identity,
+                {"receiptVerifier": verifier},
+                "sha256:" + "a" * 64,
+                "sha256:" + "e" * 64,
+            )
+            with self.assertRaisesRegex(module.Refusal, "delivery receipt"):
+                module.verify_delivery_receipt(
+                    self.repo,
+                    ticket,
+                    identity,
+                    {"receiptVerifier": verifier},
+                    "sha256:" + "a" * 64,
+                    "sha256:" + "f" * 64,
+                )
+            with self.assertRaisesRegex(module.Refusal, "delivery receipt"):
+                module.verify_delivery_receipt(
+                    self.repo,
+                    ticket,
+                    identity,
+                    {"receiptVerifier": verifier},
+                    "sha256:" + "c" * 64,
+                )
+            module.verify_delivery_receipt(
+                self.repo,
+                ticket,
+                identity,
+                {"receiptVerifier": verifier},
+                "sha256:" + "a" * 64,
+            )
+            for change in (
+                {"id": "WORK-1"},
+                {"scope": "/other"},
+                {"provider": "azure_devops"},
+                {"receiptRevision": "invalid"},
+                {"reviewedSha": "c" * 40},
+                {"landedSha": "d" * 40},
+            ):
+                invoke.return_value = SimpleNamespace(
+                    stdout=json.dumps(
+                        {**result, "value": {**result["value"], **change}}
+                    )
+                )
+                with self.assertRaisesRegex(module.Refusal, "delivery receipt"):
+                    module.verify_delivery_receipt(
+                        self.repo, ticket, identity, {"receiptVerifier": verifier}
+                    )
+        with self.assertRaisesRegex(module.Refusal, "saved tracker association"):
+            module.verify_delivery_receipt(
+                self.repo,
+                ticket,
+                module.Identity("local_tracker", "other", "item-1"),
+                {"receiptVerifier": verifier},
+            )
+        alternate = module.replace(ticket, reviewed_delivery_head="c" * 40)
+        with patch.object(
+            module,
+            "run",
+            return_value=SimpleNamespace(
+                stdout=json.dumps(
+                    {**result, "value": {**result["value"], "reviewedSha": "c" * 40}}
+                )
+            ),
+        ):
+            module.verify_delivery_receipt(
+                self.repo, alternate, identity, {"receiptVerifier": verifier}
+            )
+
+    def test_completion_uses_exact_snapshot_and_recovers_a_lost_response(self):
+        spec = importlib.util.spec_from_file_location("workflow_complete_test", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        ticket = module.Ticket(A, merge="b" * 40, tip="a" * 40)
+        identity = module.Identity("local_tracker", "fixture", "item-1")
+        record = {"primary": module.asdict(identity), "related": []}
+        verifier = {
+            "associationTracker": "local_tracker",
+            "associationScope": "fixture",
+        }
+        options = {
+            "enabled": True,
+            "receiptVerifier": verifier,
+            "completionCommand": {"command": "/usr/bin/node", "args": ["cli.js"]},
+        }
+        proof = {
+            "id": identity.item,
+            "reviewedSha": ticket.tip,
+            "landedSha": ticket.merge,
+            "review": "sha256:" + "d" * 64,
+            "verification": "sha256:" + "e" * 64,
+            "baseSha": "f" * 40,
+            "destination": "main",
+        }
+        path = self.repo / "delivery-input.json"
+        path.write_text(json.dumps(proof))
+
+        def invoke(_repo, *args):
+            self.assertEqual(json.loads(Path(args[-3]).read_text()), proof)
+            self.assertEqual(args[-2:], ("--approve-digest", "sha256:" + "c" * 64))
+            raise module.Refusal("response lost")
+
+        from integrations.contracts import LogicalState
+
+        with (
+            patch.object(module, "association_options", return_value=({}, options)),
+            patch("integrations.adapters.tracker_adapter"),
+            patch(
+                "integrations.tracker_bindings.read_tracker_item",
+                return_value=SimpleNamespace(
+                    id="item-1", state=LogicalState.IN_PROGRESS
+                ),
+            ),
+            patch.object(module, "tracker_identity", return_value=identity),
+            patch.object(module, "branch_associations", return_value=[record]),
+            patch(
+                "policy.parent_completion.check_parent_completion",
+                return_value=SimpleNamespace(is_denied=lambda: False),
+            ),
+            patch.object(module, "run", side_effect=invoke) as command,
+            patch.object(module, "verify_tracker_done") as readback,
+        ):
+            module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            self.assertEqual(command.call_count, 1)
+            readback.assert_called_once_with(
+                self.repo, ticket, "sha256:" + "c" * 64, module.delivery_input(path)[2]
+            )
+            readback.reset_mock()
+            command.side_effect = None
+            module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            readback.assert_called_once_with(
+                self.repo, ticket, "sha256:" + "c" * 64, module.delivery_input(path)[2]
+            )
+            readback.side_effect = module.Refusal("delivery receipt mismatch")
+            with self.assertRaisesRegex(module.Refusal, "delivery receipt mismatch"):
+                module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            command.side_effect = invoke
+            with self.assertRaisesRegex(module.Refusal, "outcome is unconfirmed"):
+                module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            self.assertEqual(command.call_count, 4)
+            path.write_text(json.dumps({**proof, "landedSha": "d" * 40}))
+            with self.assertRaisesRegex(module.Refusal, "does not match"):
+                module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            self.assertEqual(command.call_count, 4)
+
+    def test_completion_never_rewrites_a_done_ticket_or_retries_unconfirmed_delivery(
+        self,
+    ):
+        spec = importlib.util.spec_from_file_location(
+            "workflow_complete_refusal_test", SCRIPT
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        from integrations.contracts import LogicalState
+
+        ticket = module.Ticket(A, merge="b" * 40, tip="a" * 40)
+        identity = module.Identity("local_tracker", "fixture", "item-1")
+        options = {
+            "enabled": True,
+            "receiptVerifier": {
+                "associationTracker": "local_tracker",
+                "associationScope": "fixture",
+            },
+            "completionCommand": {"command": "/usr/bin/node", "args": []},
+        }
+        record = {"primary": module.asdict(identity), "related": []}
+        path = self.repo / "delivery-input.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "id": identity.item,
+                    "reviewedSha": ticket.tip,
+                    "landedSha": ticket.merge,
+                    "review": "sha256:" + "d" * 64,
+                    "verification": "sha256:" + "e" * 64,
+                    "baseSha": "f" * 40,
+                    "destination": "main",
+                }
+            )
+        )
+        with (
+            patch.object(module, "association_options", return_value=({}, options)),
+            patch.object(module, "tracker_identity", return_value=identity),
+            patch.object(module, "branch_associations", return_value=[record]),
+            patch("integrations.adapters.tracker_adapter"),
+            patch("integrations.tracker_bindings.read_tracker_item") as read,
+            patch(
+                "policy.parent_completion.check_parent_completion",
+                return_value=SimpleNamespace(is_denied=lambda: False),
+            ),
+            patch.object(
+                module, "run", side_effect=module.Refusal("connection lost")
+            ) as command,
+            patch.object(
+                module, "verify_tracker_done", side_effect=module.Refusal("unavailable")
+            ),
+        ):
+            read.return_value = SimpleNamespace(id="item-1", state=LogicalState.DONE)
+            with self.assertRaisesRegex(module.Refusal, "not In Progress"):
+                module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            command.assert_not_called()
+            read.return_value = SimpleNamespace(
+                id="item-1", state=LogicalState.IN_PROGRESS
+            )
+            with self.assertRaisesRegex(module.Refusal, "outcome is unconfirmed"):
+                module.complete_delivery(self.repo, ticket, path, "sha256:" + "c" * 64)
+            self.assertEqual(command.call_count, 1)
+
+    def test_finish_runs_configured_completion_only_when_readback_is_not_done(self):
+        spec = importlib.util.spec_from_file_location(
+            "workflow_finish_completion_test", SCRIPT
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        ticket = module.Ticket(A, merge="b" * 40, tip="a" * 40)
+        options = {
+            "enabled": True,
+            "receiptVerifier": {"command": "/verifier"},
+            "completionCommand": {"command": "/closeout"},
+        }
+        with (
+            patch.object(module, "active", return_value=ticket),
+            patch.object(module, "source_branch", return_value="main"),
+            patch.object(module, "checkout_for", return_value=self.repo),
+            patch.object(module, "refresh", return_value="c" * 40),
+            patch.object(module, "git", return_value=ticket.tip),
+            patch.object(module, "ancestor", return_value=True),
+            patch.object(module, "association_options", return_value=({}, options)),
+            patch.object(module, "verify_tracker_done") as readback,
+            patch.object(module, "complete_delivery") as complete,
+            patch.object(module, "close_session"),
+            patch.object(module, "on_branch"),
+            patch.object(module, "synchronized"),
+            patch.object(module, "clean") as ensure_clean,
+            patch.object(module, "save") as save,
+        ):
+            proof = self.repo / "proof.json"
+            digest = "sha256:" + "c" * 64
+            proof.write_text(
+                json.dumps(
+                    {
+                        "id": "item-1",
+                        "review": "sha256:" + "d" * 64,
+                        "verification": "sha256:" + "e" * 64,
+                        "reviewedSha": ticket.tip,
+                        "landedSha": ticket.merge,
+                        "baseSha": "f" * 40,
+                        "destination": "main",
+                    }
+                )
+            )
+            with self.assertRaisesRegex(module.Refusal, "Could not read"):
+                module.finish(self.repo, "WORK-1", self.repo / "missing.json", digest)
+            readback.side_effect = module.Refusal("not done")
+            finished = module.finish(self.repo, "WORK-1", proof, digest)
+            self.assertIn("WORK-1 closed", finished)
+            self.assertIn("main is current", finished)
+            self.assertIn(f"Offer cleanup of {A}", finished)
+            complete.assert_called_once_with(self.repo, ticket, proof, digest)
+            complete.reset_mock()
+            readback.side_effect = None
+            self.assertIn(
+                "WORK-1 closed", module.finish(self.repo, "WORK-1", proof, digest)
+            )
+            complete.assert_not_called()
+            readback.assert_called_with(
+                self.repo, ticket, digest, module.delivery_input(proof)[2]
+            )
+            ensure_clean.side_effect = module.Refusal("dirty checkout")
+            save.reset_mock()
+            with self.assertRaisesRegex(module.Refusal, "dirty checkout"):
+                module.finish(self.repo, "WORK-1", proof, digest)
+            save.assert_not_called()
+            ensure_clean.side_effect = None
+            readback.side_effect = module.Refusal("delivery receipt mismatch")
+            complete.side_effect = module.Refusal("not In Progress")
+            with self.assertRaisesRegex(module.Refusal, "not In Progress"):
+                module.finish(self.repo, "WORK-1", proof, digest)
+            with self.assertRaisesRegex(module.Refusal, "both the delivery input"):
+                module.finish(self.repo, "WORK-1", proof, None)
 
     def test_only_a_verified_current_tip_can_close_out_and_start_next(self):
         (self.repo / ".harness").mkdir()
@@ -337,21 +1115,26 @@ else:
         self.assertEqual((self.root / "session").read_text(), "closed")
         self.assertEqual(self.git(main_checkout, "branch", "--show-current"), "main")
 
-    def test_start_binds_a_story_using_the_configured_tracker(self):
+    def configured_local_tracker(self, *, shared=False):
         from scripts.integrations.local_tracker import (
             LOCAL_TRACKER_BINDINGS,
             LocalTrackerStore,
         )
 
         store = LocalTrackerStore({"projectRoot": str(self.repo)})
-        feature = store.create_work_item("feature", "Feature", "")
-        story = store.create_work_item("user_story", "Story", "", feature.id)
-        unrelated = store.create_work_item("feature", "Other", "")
         config = {
             "schemaVersion": 1,
             "branchTemplate": "{category}/{key}-{slug}",
             "tracker": {
                 "adapter": "local_tracker",
+                "ticketFlow": {
+                    "enabled": True,
+                    **(
+                        {"shareAssociations": True, "associationRepository": "fixture"}
+                        if shared
+                        else {}
+                    ),
+                },
                 "connection": {
                     "command": sys.executable,
                     "args": [
@@ -372,6 +1155,13 @@ else:
         (self.repo / ".git" / "info" / "exclude").write_text(
             "/.codex-workflows/\n/.local-tracker/\n"
         )
+        return store, config, directory / "integrations.json"
+
+    def test_start_binds_a_story_using_the_configured_tracker(self):
+        store, config, settings = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Feature", "")
+        story = store.create_work_item("user_story", "Story", "", feature.id)
+        unrelated = store.create_work_item("feature", "Other", "")
         name = f"feature/{feature.key}-example"
         self.assertIn(
             "direct child", self.flow("start", name, "--ticket", unrelated.key, code=2)
@@ -384,6 +1174,377 @@ else:
             self.git(self.repo, "config", "--get", "workflow.ticketFlow")
         )
         self.assertEqual(record["work_item"], story.key)
+        registry = json.loads(
+            self.git(self.repo, "config", "--get", "workflow.ticketAssociations")
+        )
+        association = registry["associations"][0]
+        self.assertEqual(association["branch"], f"refs/heads/{name}")
+        self.assertEqual(association["primary"]["item"], feature.id)
+        self.assertEqual(association["related"][0]["item"], story.id)
+        config["tracker"]["scope"] = "different-tracker"
+        config["tracker"]["connection"]["command"] = "no-read-expected"
+        settings.write_text(json.dumps(config))
+        self.flow("resume")
+        self.assertEqual(
+            registry,
+            json.loads(
+                self.git(self.repo, "config", "--get", "workflow.ticketAssociations")
+            ),
+        )
+
+    def test_resume_requires_explicit_primary_when_scoped_claim_is_missing(self):
+        store, config, settings = self.configured_local_tracker()
+        hint = store.create_work_item("feature", "Branch name hint", "")
+        chosen = store.create_work_item("feature", "Explicit primary", "")
+        name = f"feature/{hint.key}-example"
+        self.git(self.repo, "switch", "-q", "-c", name)
+        self.assertIn("--primary", self.flow("resume", code=2))
+        listing = self.git(self.repo, "config", "--local", "--list").lower()
+        self.assertNotIn("workflow.ticketassociations=", listing)
+        self.assertNotIn("workflow.ticketflow=", listing)
+        self.flow("resume", "--primary", chosen.key)
+        self.assertEqual(self.flow("key").strip(), chosen.key)
+        recorded = json.loads(
+            self.git(
+                self.repo, "config", "--local", "--get", "workflow.ticketAssociations"
+            )
+        )
+        self.assertEqual(recorded["associations"][0]["primary"]["item"], chosen.id)
+        self.assertIn(
+            "different recorded association",
+            self.flow("resume", "--primary", hint.key, code=2),
+        )
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        config["tracker"]["scope"] = "different-tracker"
+        config["tracker"]["connection"]["command"] = "no-read-expected"
+        settings.write_text(json.dumps(config))
+        self.flow("resume")
+        self.assertEqual(self.flow("key").strip(), chosen.key)
+
+    def test_reconciling_warn_mode_archived_primary_preserves_protected_evidence(self):
+        store, config, settings = self.configured_local_tracker(shared=True)
+        config["tracker"]["ticketFlow"]["oneTicketMode"] = "warn"
+        settings.write_text(json.dumps(config))
+        hint = store.create_work_item("feature", "Legacy primary", "")
+        chosen = store.create_work_item("feature", "Explicit primary", "")
+        name = f"feature/{hint.key}-example"
+        self.git(self.repo, "switch", "-q", "-c", name)
+        self.git(self.repo, "config", "--local", "user.name", "Fixture")
+        self.git(
+            self.repo, "config", "--local", "user.email", "fixture@example.invalid"
+        )
+        revision = self.git(self.repo, "rev-parse", "HEAD")
+        legacy = {"branch": name, "primary_key": hint.key, "merge": "", "tip": ""}
+        other = json.dumps(
+            {"branch": B, "primary_key": "WORK-2", "merge": "", "tip": ""}
+        )
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", other)
+
+        def set_archive(record):
+            return self.git(
+                self.repo,
+                "config",
+                "--local",
+                "workflow.ticketFlowRecords",
+                json.dumps({name: record}),
+            )
+
+        for evidence in (
+            {"work_item": "STORY-1"},
+            {"merge": revision, "tip": revision},
+        ):
+            with self.subTest(evidence=evidence):
+                archived = {**legacy, **evidence}
+                set_archive(archived)
+                self.assertIn(
+                    "saved child or delivery evidence",
+                    self.flow("resume", "--primary", chosen.key, code=2),
+                )
+                self.assertEqual(
+                    self.git(
+                        self.repo, "config", "--local", "--get", "workflow.ticketFlow"
+                    ),
+                    other,
+                )
+                self.assertEqual(
+                    json.loads(
+                        self.git(
+                            self.repo,
+                            "config",
+                            "--local",
+                            "--get",
+                            "workflow.ticketFlowRecords",
+                        )
+                    )[name],
+                    archived,
+                )
+                self.assertEqual(
+                    self.git(
+                        self.repo,
+                        "ls-remote",
+                        "--refs",
+                        "origin",
+                        "refs/heads/workflow-ticket-associations",
+                    ),
+                    "",
+                )
+                self.assertNotIn(
+                    "workflow.ticketassociations=",
+                    self.git(self.repo, "config", "--local", "--list").lower(),
+                )
+
+        set_archive(legacy)
+        self.flow("resume", "--primary", chosen.key)
+        self.assertEqual(self.flow("key").strip(), chosen.key)
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        set_archive(legacy)
+        self.flow("resume")
+        self.assertEqual(self.flow("key").strip(), chosen.key)
+
+    def test_shared_claim_rereads_after_conflicts_and_a_lost_push_response(self):
+        spec = importlib.util.spec_from_file_location("workflow_ticket_flow", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        from ticket_flow_associations import (
+            SHARED,
+            Association,
+            Identity,
+            claim_shared,
+            read_shared,
+        )
+
+        self.git(self.writer, "remote", "add", "origin", str(self.remote))
+        for checkout in (self.repo, self.writer):
+            self.git(checkout, "config", "--local", "user.name", "Fixture")
+            self.git(
+                checkout, "config", "--local", "user.email", "fixture@example.invalid"
+            )
+
+        def invoke(checkout, *args, input=None):
+            return module.run(checkout, "git", *args, input=input).stdout.strip()
+
+        def send(checkout, *args):
+            try:
+                invoke(checkout, *args)
+            except module.Refusal as error:
+                return str(error)
+            return None
+
+        def local(*args, **kwargs):
+            return invoke(self.repo, *args, **kwargs)
+
+        def remote(*args, **kwargs):
+            return invoke(self.writer, *args, **kwargs)
+
+        first = Identity("local_tracker", "scope", "WORK-1")
+        second = Identity("local_tracker", "scope", "WORK-2")
+        primary = Association("fixture", f"refs/heads/{A}", "refs/heads/main", first)
+        independent = Association(
+            "fixture", f"refs/heads/{B}", "refs/heads/main", second
+        )
+        attempts = []
+
+        def race(*args):
+            attempts.append(args)
+            if len(attempts) == 1:
+                claim_shared(
+                    remote,
+                    lambda *push: send(self.writer, *push),
+                    read_shared(remote),
+                    independent,
+                )
+                return send(self.repo, *args)
+            self.assertIsNone(send(self.repo, *args))
+            return "Push connection closed after receiving objects."
+
+        records = claim_shared(local, race, read_shared(local), primary)
+        self.assertEqual(records, read_shared(local).records)
+        self.assertEqual(set(records), {primary, independent})
+        self.assertEqual(len(attempts), 2)
+        for args in attempts:
+            self.assertEqual(args[:2], ("push", "origin"))
+            self.assertRegex(args[2], rf"^[0-9a-f]+:{SHARED}$")
+
+        third = Identity("local_tracker", "scope", "WORK-3")
+        winner = Association(
+            "fixture", "refs/heads/feature/WORK-3-winner", "refs/heads/main", third
+        )
+        loser = Association(
+            "fixture", "refs/heads/feature/WORK-3-loser", "refs/heads/main", third
+        )
+
+        def lose_race(*args):
+            claim_shared(
+                remote,
+                lambda *push: send(self.writer, *push),
+                read_shared(remote),
+                winner,
+            )
+            return send(self.repo, *args)
+
+        with self.assertRaisesRegex(ValueError, "already associated.*winner"):
+            claim_shared(local, lose_race, read_shared(local), loser)
+        self.assertEqual(
+            set(read_shared(local).records), {primary, independent, winner}
+        )
+
+        pushes = []
+        with self.assertRaisesRegex(ValueError, "publication.*retry"):
+            claim_shared(
+                local,
+                lambda *args: pushes.append(args) or "Remote read-only.",
+                read_shared(local),
+                Association(
+                    "fixture",
+                    "refs/heads/feature/WORK-4-new",
+                    "refs/heads/main",
+                    Identity("local_tracker", "scope", "WORK-4"),
+                ),
+            )
+        self.assertEqual(len(pushes), 3)
+        self.assertEqual(
+            set(read_shared(local).records), {primary, independent, winner}
+        )
+
+    def test_interrupted_shared_claim_restores_related_and_scoped_primary(self):
+        store, config, settings = self.configured_local_tracker(shared=True)
+        primary = store.create_work_item("feature", "Primary", "")
+        child = store.create_work_item("user_story", "Child", "", primary.id)
+        name = f"feature/{primary.key}-primary"
+        self.git(self.repo, "config", "--local", "user.name", "Fixture")
+        self.git(
+            self.repo, "config", "--local", "user.email", "fixture@example.invalid"
+        )
+        self.flow("start", name, "--related", child.key)
+        registry_key = "workflow.ticketAssociations"
+        first_registry = self.git(self.repo, "config", "--local", "--get", registry_key)
+        self.git(
+            self.repo,
+            "config",
+            "--local",
+            registry_key,
+            '{"version":1,"associations":[]}',
+        )
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        config["tracker"].update(scope="changed")
+        config["tracker"]["connection"]["command"] = "no-read-expected"
+        settings.write_text(json.dumps(config))
+        self.flow("resume")
+        self.assertEqual(
+            self.git(self.repo, "config", "--local", "--get", registry_key),
+            first_registry,
+        )
+        self.assertEqual(self.flow("key").strip(), primary.key)
+        config["tracker"].pop("scope")
+        config["tracker"]["connection"]["command"] = sys.executable
+        settings.write_text(json.dumps(config))
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        self.git(self.repo, "switch", "-q", "main")
+        self.flow("start", f"feature/{child.key}-independent")
+        registered = json.loads(
+            self.git(self.repo, "config", "--local", "--get", registry_key)
+        )
+        self.assertEqual(
+            {record["primary"]["item"] for record in registered["associations"]},
+            {primary.id, child.id},
+        )
+
+    def test_start_without_naming_rule_uses_explicit_primary_and_selected_child(self):
+        store, config, settings = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Feature", "")
+        story = store.create_work_item("user_story", "Story", "", feature.id)
+        config["branchTemplate"] = ""
+        settings.write_text(json.dumps(config))
+        name = "accessibility-updates"
+        self.assertIn("--primary", self.flow("start", name, code=2))
+        self.flow("match-branch-name", name, code=2)
+        self.flow("start", name, "--primary", feature.key, "--ticket", story.key)
+        self.assertEqual(self.flow("branch-key", name).strip(), feature.key)
+        self.assertEqual(self.flow("key").strip(), story.key)
+        self.flow("pause", "--next", "Continue the Story")
+        self.assertIn(
+            "paused", self.flow("start", "other-ticket", "--primary", story.key, code=2)
+        )
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        self.assertIn("Continue the Story", self.flow("resume"))
+        self.assertEqual(self.flow("key").strip(), story.key)
+
+    def test_removing_naming_rule_preserves_existing_scoped_association(self):
+        store, config, settings = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Feature", "")
+        name = f"feature/{feature.key}-example"
+        self.flow("start", name)
+        key = "workflow.ticketAssociations"
+        old = json.loads(self.git(self.repo, "config", "--local", "--get", key))
+        old["associations"][0].pop("primary_key")
+        self.git(self.repo, "config", "--local", key, json.dumps(old))
+        self.git(self.repo, "config", "--local", "workflow.ticketFlow", "null")
+        config["branchTemplate"] = ""
+        settings.write_text(json.dumps(config))
+        self.flow("resume")
+        self.assertEqual(self.flow("key").strip(), feature.key)
+        self.assertEqual(
+            json.loads(self.git(self.repo, "config", "--local", "--get", key)), old
+        )
+
+    def test_branch_warning_still_requires_verified_identity(self):
+        store, config, settings = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Feature", "")
+        name = "accessibility-updates"
+        self.assertIn(
+            "convention", self.flow("start", name, "--primary", feature.key, code=2)
+        )
+        config["tracker"]["ticketFlow"]["branchMode"] = "warn"
+        settings.write_text(json.dumps(config))
+        self.assertIn("--primary", self.flow("start", name, code=2))
+        output = self.flow("start", name, "--primary", feature.key)
+        self.assertIn("Warning:", output)
+        self.assertEqual(self.flow("key").strip(), feature.key)
+        config["tracker"]["ticketFlow"]["branchMode"] = "block"
+        settings.write_text(json.dumps(config))
+        self.flow("check-branch", name)
+
+    def test_pr_title_rule_can_warn_or_be_removed(self):
+        _, config, settings = self.configured_local_tracker()
+        options = config["tracker"]["ticketFlow"]
+        options["prTitleTemplate"] = "{key}: {title}"
+        settings.write_text(json.dumps(config))
+        args = ("check-pr-title", "--key", "WORK-1", "--title", "Descriptive title")
+        self.assertIn("convention", self.flow(*args, code=2))
+        options["prTitleMode"] = "warn"
+        settings.write_text(json.dumps(config))
+        self.assertIn("Warning:", self.flow(*args))
+        options["prTitleTemplate"] = ""
+        settings.write_text(json.dumps(config))
+        self.assertNotIn("Warning:", self.flow(*args))
+
+    def test_story_start_uses_selected_scoped_identity_instead_of_name(self):
+        scripts = str(SCRIPT.parents[1])
+        sys.path.insert(0, scripts)
+        self.addCleanup(sys.path.remove, scripts)
+        from scripts.integrations.adapters import tracker_adapter
+        from scripts.integrations.config import load_config
+        from scripts.integrations.contracts import IntegrationError
+        from scripts.integrations.story_ready import _branch
+
+        store, config, settings = self.configured_local_tracker()
+        feature = store.create_work_item("feature", "Feature", "")
+        story = store.create_work_item("user_story", "Selected", "", feature.id)
+        other = store.create_work_item("user_story", "Related", "", feature.id)
+        name = f"feature/{feature.key}-example"
+        self.flow("start", name, "--ticket", story.key, "--related", other.key)
+        loaded = load_config(self.repo)
+        self.assertEqual(
+            _branch(loaded, story.key, story.id, tracker_adapter(loaded.tracker)), name
+        )
+        with self.assertRaisesRegex(IntegrationError, "selected Story"):
+            _branch(loaded, other.key, other.id, tracker_adapter(loaded.tracker))
+        config["tracker"]["scope"] = "another-project"
+        settings.write_text(json.dumps(config))
+        changed = load_config(self.repo)
+        with self.assertRaisesRegex(IntegrationError, "configured tracker differs"):
+            _branch(changed, story.key, story.id, tracker_adapter(changed.tracker))
 
     def test_selecting_a_story_preserves_the_branch_and_cannot_be_replaced(self):
         self.flow("start", A)

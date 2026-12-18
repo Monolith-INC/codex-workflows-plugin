@@ -157,7 +157,9 @@ def _same_identity(expected: ActivationItem, observed: WorkItem) -> bool:
     )
 
 
-def apply_activation(tracker: TrackerAdapter, plan: ActivationPlan) -> dict[str, Any]:
+def apply_activation(
+    tracker: TrackerAdapter, plan: ActivationPlan, config: Any = None
+) -> dict[str, Any]:
     verified: tuple[str, ...] = ()
     changed: tuple[str, ...] = ()
     for step in plan.items:
@@ -167,15 +169,23 @@ def apply_activation(tracker: TrackerAdapter, plan: ActivationPlan) -> dict[str,
                 raise IntegrationError(
                     "activation_plan_changed", f"{step.key} changed before activation."
                 )
-            if step.state != ACTIVE:
-                tracker.activate_work_item(current)
+            guarded = config is not None and isinstance(
+                tracker.config.get("checkpointConnection"), dict
+            )
+            if step.state != ACTIVE or guarded and step.id == plan.items[0].id:
+                if guarded:
+                    from .activation_checkpoint import activate_guarded
+
+                    activate_guarded(tracker, config, current, plan)
+                else:
+                    tracker.activate_work_item(current)
                 confirmed = tracker.get_activation_item(step.id)
                 if not _same_identity(step, confirmed) or confirmed.state != ACTIVE:
                     raise IntegrationError(
                         "activation_unconfirmed",
                         f"Could not verify activation of {step.key}.",
                     )
-                changed = (*changed, step.id)
+                changed = (*changed, step.id) if step.state != ACTIVE else changed
             verified = (*verified, step.id)
         except IntegrationError as error:
             return {

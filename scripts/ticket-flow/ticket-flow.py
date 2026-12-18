@@ -1,20 +1,126 @@
 #!/usr/bin/env python3
 """Start and close a ticket in this repository, with one active branch per clone."""
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ticket_flow import source_branch  # noqa: E402
+from ticket_flow import local_associations, source_branch, tracker_scope  # noqa: E402
+from ticket_flow_associations import (  # noqa: E402
+    REGISTRY,
+    Association,
+    Identity,
+    association,
+    claim_shared,
+    combine,
+    encode,
+    find,
+    label,
+    read_shared,
+    valid_branch_ref,
+)
+
+
+def branch_naming(repo: Path) -> tuple[str, str]:
+    from integrations.config import load_config
+    from integrations.contracts import IntegrationError
+
+    try:
+        config = load_config(repo)
+        return config.branch_template, config.tracker.get("ticketFlow", {}).get(
+            "branchMode", "block"
+        )
+    except IntegrationError as error:
+        if error.code != "not_configured":
+            raise Refusal(f"Cannot recover the branch convention: {error}") from error
+        return "{category}/{key}-{slug}", "block"
+
+
+def convention_key(template: str, name: str) -> str | None:
+    from integrations.branch_convention import branch_key
+
+    result = branch_key(template, name)
+    return result if result and re.fullmatch(KEY, result) else None
+
+
+def configured_branch_key(repo: Path, name: str) -> str | None:
+    return convention_key(branch_naming(repo)[0], name)
+
+
+def match_branch_name(repo: Path, name: str) -> str:
+    key = configured_branch_key(repo, name)
+    if key is None:
+        raise Refusal("This branch name does not match an enabled naming convention.")
+    return key
+
+
+def check_branch(repo: Path, name: str) -> str:
+    template, mode = branch_naming(repo)
+    if (
+        not template
+        or convention_key(template, name)
+        or branch_associations(repo, name)
+    ):
+        return ""
+    if mode != "warn":
+        raise Refusal("Use the branch convention selected during workflow setup.")
+    print(
+        "Warning: branch name does not match the configured convention.",
+        file=sys.stderr,
+    )
+    return ""
+
+
+def require_branch_key(repo: Path, name: str) -> str:
+    records = branch_associations(repo, name)
+    match records:
+        case [_, _, *_]:
+            raise Refusal(
+                "Reconcile the conflicting scoped associations for this branch."
+            )
+        case [record] if key := record.get("primary_key"):
+            return key
+        case [] if key := configured_branch_key(repo, name):
+            return key
+    bound = current(repo)
+    if bound is not None and bound.branch == name:
+        return bound.primary_key or bound.key
+    match records:
+        case [record]:
+            return recover_primary_key(repo, association(record).primary)
+    raise Refusal(
+        f"{name} has no registered primary ticket. Use ticket-flow.py resume."
+    )
+
+
+def ticket_for(
+    repo: Path, name: str, merge: str = "", tip: str = "", item: str = ""
+) -> Ticket:
+    from integrations.local_identity import numeric_alias
+
+    records = branch_associations(repo, name)
+    record = records[0] if len(records) == 1 else {}
+    key = record.get("primary_key") or require_branch_key(repo, name)
+    primary = record.get("primary", {})
+    canonical = (
+        primary.get("item", "") if primary.get("tracker") == "local_tracker" else ""
+    )
+    selected = item or (canonical if numeric_alias(key, canonical) else "")
+    return Ticket(name, merge, tip, selected, key)
 
 
 def origin_branch(repo: Path) -> str:
@@ -23,9 +129,13 @@ def origin_branch(repo: Path) -> str:
 
 STATE = "workflow.ticketFlow"
 COMBINED_STATE = "workflow.combinedDeliveries"
+PAUSE_STATE = "workflow.ticketFlowPause"
+TICKET_RECORDS = "workflow.ticketFlowRecords"
+PAUSE_RECORDS = "workflow.ticketFlowPauseRecords"
 KEY = r"(?:[A-Z][A-Z0-9]*-)?[0-9]+"
 BRANCH = re.compile(rf"[a-z][a-z0-9-]*/({KEY})-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+PR_NUMBER = re.compile(r"[1-9][0-9]*")
 
 
 class Refusal(Exception):
@@ -38,9 +148,14 @@ class Ticket:
     merge: str = ""
     tip: str = ""
     work_item: str = ""
+    primary_key: str = ""
+    reviewed_delivery_head: str = ""
+    delivery_pr: str = ""
 
     @property
     def key(self) -> str:
+        if self.primary_key:
+            return self.work_item or self.primary_key
         match BRANCH.fullmatch(self.branch):
             case re.Match() as parsed:
                 return self.work_item or parsed.group(1)
@@ -49,10 +164,19 @@ class Ticket:
 
 
 def run(
-    repo: Path, *command: str, accepted: tuple[int, ...] = (0,)
+    repo: Path,
+    *command: str,
+    accepted: tuple[int, ...] = (0,),
+    input: str | None = None,
 ) -> subprocess.CompletedProcess:
     result = subprocess.run(
-        command, cwd=repo, capture_output=True, text=True, timeout=25, check=False
+        command,
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+        input=input,
     )
     if result.returncode not in accepted:
         detail = (
@@ -76,11 +200,11 @@ def branch(repo: Path) -> str:
     return git(repo, "branch", "--show-current")
 
 
-def current(repo: Path) -> Ticket | None:
+def current(repo: Path, *, recover: bool = True) -> Ticket | None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from ticket_flow import read_or_restore_binding
 
-    raw = read_or_restore_binding(repo)
+    raw = read_or_restore_binding(repo, recover=recover)
     if raw is None or raw == "null":
         return None
     try:
@@ -94,20 +218,110 @@ def current(repo: Path) -> Ticket | None:
     item = record.get("work_item", "")
     if not isinstance(item, str) or (item and not re.fullmatch(KEY, item)):
         raise Refusal("The active ticket reference is unreadable.")
+    primary = record.get("primary_key", "")
+    if not isinstance(primary, str) or (primary and not re.fullmatch(KEY, primary)):
+        raise Refusal("The original branch ticket reference is unreadable.")
+    delivery_head = record.get("reviewed_delivery_head", "")
+    if not isinstance(delivery_head, str) or (
+        delivery_head and not SHA.fullmatch(delivery_head)
+    ):
+        raise Refusal("The reviewed delivery reference is unreadable.")
+    delivery_pr = record.get("delivery_pr", "")
+    if not isinstance(delivery_pr, str) or (
+        delivery_pr and not PR_NUMBER.fullmatch(delivery_pr)
+    ):
+        raise Refusal("The verified pull request reference is unreadable.")
     match record:
-        case {"branch": str(name), "merge": "", "tip": ""} if BRANCH.fullmatch(name):
-            return Ticket(name, work_item=item)
         case {"branch": str(name), "merge": str(merge), "tip": str(tip)} if (
-            BRANCH.fullmatch(name) and SHA.fullmatch(merge) and SHA.fullmatch(tip)
+            valid_branch_ref(f"refs/heads/{name}")
+            and (
+                (not merge and not tip) or (SHA.fullmatch(merge) and SHA.fullmatch(tip))
+            )
+            and (not (delivery_head or delivery_pr) or bool(merge))
         ):
-            return Ticket(name, merge, tip, item)
+            legacy = BRANCH.fullmatch(name)
+            key = (
+                primary
+                or configured_branch_key(repo, name)
+                or (legacy.group(1) if legacy else None)
+            )
+            if not key:
+                raise Refusal("The original branch ticket reference is unavailable.")
+            return Ticket(name, merge, tip, item, key, delivery_head, delivery_pr)
         case _:
             raise Refusal(
                 "The active ticket record is unreadable. Inspect the ticket status before continuing."
             )
 
 
+def one_ticket_warn(repo: Path) -> bool:
+    return association_options(repo)[1].get("oneTicketMode", "block") == "warn"
+
+
+def records(repo: Path, key: str) -> dict:
+    raw = run(repo, "git", "config", "--local", "--get", key, accepted=(0, 1))
+    if raw.returncode == 1:
+        return {}
+    value = json.loads(raw.stdout)
+    if not isinstance(value, dict) or any(
+        not isinstance(k, str) or not isinstance(v, dict) for k, v in value.items()
+    ):
+        raise Refusal(
+            f"The saved workflow records in {key} are unreadable. Preserve and reconcile them."
+        )
+    return value
+
+
+def saved_ticket(name: str, data: dict) -> Ticket:
+    ticket = Ticket(**data)
+    if (
+        ticket.branch != name
+        or not valid_branch_ref(f"refs/heads/{ticket.branch}")
+        or not re.fullmatch(KEY, ticket.key)
+        or (ticket.work_item and not re.fullmatch(KEY, ticket.work_item))
+        or (ticket.primary_key and not re.fullmatch(KEY, ticket.primary_key))
+    ):
+        raise Refusal("The saved ticket record is invalid. Preserve and reconcile it.")
+    if (
+        (bool(ticket.merge) != bool(ticket.tip))
+        or (ticket.merge and not SHA.fullmatch(ticket.merge))
+        or (ticket.tip and not SHA.fullmatch(ticket.tip))
+        or (
+            ticket.delivery_pr
+            and (not ticket.merge or not PR_NUMBER.fullmatch(ticket.delivery_pr))
+        )
+        or (
+            ticket.reviewed_delivery_head
+            and (not ticket.merge or not SHA.fullmatch(ticket.reviewed_delivery_head))
+        )
+    ):
+        raise Refusal(
+            "The saved ticket delivery record is invalid. Preserve and reconcile it."
+        )
+    return ticket
+
+
+def archived_ticket(repo: Path, name: str) -> Ticket | None:
+    data = records(repo, TICKET_RECORDS).get(name)
+    return saved_ticket(name, data) if data is not None else None
+
+
 def save(repo: Path, ticket: Ticket | None) -> str:
+    if one_ticket_warn(repo):
+        active_ticket = current(repo)
+        existing = records(repo, TICKET_RECORDS)
+        saved = {
+            **existing,
+            **({active_ticket.branch: asdict(active_ticket)} if active_ticket else {}),
+        }
+        updated = {
+            key: value
+            for key, value in saved.items()
+            if not (ticket is None and active_ticket and key == active_ticket.branch)
+        }
+        if ticket is not None:
+            updated = {**updated, ticket.branch: asdict(ticket)}
+        git(repo, "config", "--local", TICKET_RECORDS, json.dumps(updated))
     value = json.dumps(asdict(ticket) if ticket else None)
     git(repo, "config", "--local", "workflow.ticketFlowLastGood", value)
     return git(repo, "config", "--local", STATE, value)
@@ -208,6 +422,87 @@ def combined_records(repo: Path) -> dict:
     return records
 
 
+def change_matches(
+    repo: Path, tip: str, parent: str, targets: tuple[tuple[str, bool], ...]
+) -> bool:
+    """Check whether the reviewed patch can be applied or reversed in each tree."""
+    try:
+        source_base = git(repo, "--no-replace-objects", "merge-base", tip, parent)
+        diff = subprocess.run(
+            [
+                "git",
+                "--no-replace-objects",
+                "diff",
+                "--binary",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                source_base,
+                tip,
+                "--",
+            ],
+            cwd=repo,
+            capture_output=True,
+            timeout=25,
+            check=False,
+        )
+        if diff.returncode or not diff.stdout:
+            return False
+        with tempfile.TemporaryDirectory(prefix="codex-workflow-compare-") as directory:
+
+            def matches(target: str, reverse: bool) -> bool:
+                env = {
+                    **os.environ,
+                    "GIT_INDEX_FILE": str(Path(directory) / target),
+                    "GIT_NO_REPLACE_OBJECTS": "1",
+                }
+                tree = subprocess.run(
+                    ["git", "read-tree", target],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    timeout=25,
+                    check=False,
+                )
+                return (
+                    tree.returncode == 0
+                    and subprocess.run(
+                        [
+                            "git",
+                            "apply",
+                            "--cached",
+                            *(("--reverse",) if reverse else ()),
+                            "--check",
+                            "--binary",
+                        ],
+                        cwd=repo,
+                        env=env,
+                        input=diff.stdout,
+                        capture_output=True,
+                        timeout=25,
+                        check=False,
+                    ).returncode
+                    == 0
+                )
+
+            return all(matches(target, reverse) for target, reverse in targets)
+    except (Refusal, OSError, subprocess.SubprocessError):
+        return False
+
+
+def reviewed_change_present(
+    repo: Path, tip: str, head: str, merge: str, base: str
+) -> bool:
+    """Check the source change against reviewed delivery, landing and current source trees."""
+    try:
+        parent = git(repo, "--no-replace-objects", "rev-parse", f"{merge}^1")
+    except Refusal:
+        return False
+    return change_matches(
+        repo, tip, parent, ((head, True), (merge, True), (base, True))
+    )
+
+
 def combined_delivery(
     repo: Path, name: str, tip: str, base: str, record: object
 ) -> bool:
@@ -246,6 +541,7 @@ def combined_delivery(
         == (delivery.get("headRefName"), delivery_head, merge)
         and ancestor(repo, tip, delivery_head)
         and ancestor(repo, merge, base)
+        and reviewed_change_present(repo, tip, delivery_head, merge, base)
     )
 
 
@@ -259,7 +555,7 @@ def record_combined(
 ) -> str:
     """Record a reviewed source and delivery pair; the caller must review their exact differences first."""
     if (
-        not BRANCH.fullmatch(name)
+        not known_ticket_branch(repo, name)
         or not source_pr.isdecimal()
         or not delivery_pr.isdecimal()
         or not SHA.fullmatch(source_tip)
@@ -300,6 +596,10 @@ def record_combined(
             )
 
 
+def known_ticket_branch(repo: Path, name: str) -> bool:
+    return bool(configured_branch_key(repo, name) or branch_associations(repo, name))
+
+
 def no_open_pr(repo: Path) -> None:
     fields = ("--state", "open", "--limit", "100", "--json", "headRefName,url")
     branches = git(
@@ -322,14 +622,15 @@ def no_open_pr(repo: Path) -> None:
                 *owned,
                 *(row for row in records if row["headRefName"] in branches),
             )
-            if BRANCH.fullmatch(row["headRefName"])
+            if known_ticket_branch(repo, row["headRefName"])
         ),
         None,
     )
     if pending:
-        raise Refusal(
-            f"Finish {pending['headRefName']} before starting another ticket: {pending['url']}"
-        )
+        message = f"Finish {pending['headRefName']} before starting another ticket: {pending['url']}"
+        if not one_ticket_warn(repo):
+            raise Refusal(message)
+        print(f"Warning: {message}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -370,7 +671,7 @@ def dirty_ticket_checkout(repo: Path) -> Path | None:
         (
             item.path
             for item in checkouts(repo)
-            if BRANCH.fullmatch(item.branch)
+            if known_ticket_branch(repo, item.branch)
             and (not item.path.is_dir() or git(item.path, "status", "--porcelain"))
         ),
         None,
@@ -380,7 +681,7 @@ def dirty_ticket_checkout(repo: Path) -> Path | None:
 def unfinished_branch(repo: Path, base: str) -> str | None:
     def unfinished(row: str) -> bool:
         name, head = row.split("\t", 1)
-        if not BRANCH.fullmatch(name) or ancestor(repo, head, base):
+        if not known_ticket_branch(repo, name) or ancestor(repo, head, base):
             return False
         records = github(
             repo,
@@ -419,9 +720,10 @@ def require_idle(repo: Path, requested: str) -> None:
         ):
             return
         case Ticket(name):
-            raise Refusal(
-                f"Finish {name} before starting another ticket. Check its pull request and closeout status."
-            )
+            message = f"Finish {name} before starting another ticket. Check its pull request and closeout status."
+            if not one_ticket_warn(repo):
+                raise Refusal(message)
+            print(f"Warning: {message}", file=sys.stderr)
 
 
 def local_branch_exists(repo: Path, name: str) -> bool:
@@ -455,9 +757,12 @@ def remote_branch_exists(repo: Path, name: str) -> bool:
     )
 
 
-def associated_ticket(repo: Path, name: str, item: str) -> str:
+def associated_ticket(repo: Path, name: str, item: str, primary: str = "") -> str:
     """Bind an explicit child to its branch through the configured tracker."""
-    if not item or item == Ticket(name).key:
+    if not item:
+        return ""
+    branch_ticket = primary or ticket_for(repo, name).key
+    if item == branch_ticket:
         return item
     if not re.fullmatch(KEY, item):
         raise Refusal("Supply a valid tracker ticket key.")
@@ -465,13 +770,14 @@ def associated_ticket(repo: Path, name: str, item: str) -> str:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from integrations.adapters import tracker_adapter
     from integrations.config import load_config
+    from integrations.tracker_bindings import read_tracker_item
     from ticket_flow import belongs_to_branch
 
     try:
         config = load_config(repo)
         tracker = tracker_adapter(config.tracker)
-        branch_item = tracker.get_work_item(Ticket(name).key)
-        selected = tracker.get_work_item(item)
+        branch_item = read_tracker_item(tracker, branch_ticket)
+        selected = read_tracker_item(tracker, item)
         if not belongs_to_branch(selected, branch_item):
             raise Refusal(
                 "The selected ticket is not the branch item or its direct child."
@@ -481,11 +787,197 @@ def associated_ticket(repo: Path, name: str, item: str) -> str:
         raise Refusal(f"Could not verify the ticket association: {error}") from error
 
 
-def start(repo: Path, name: str, item: str = "") -> str:
-    if not BRANCH.fullmatch(name):
-        raise Refusal("Use <category>/<ticket-key>-<lowercase-slug>.")
+def association_options(repo: Path) -> tuple[dict, dict]:
+    from integrations.config import load_config
+    from integrations.contracts import IntegrationError
+
+    try:
+        tracker = load_config(repo).tracker
+    except IntegrationError as error:
+        if error.code == "not_configured":
+            return {}, {}
+        raise Refusal(
+            f"Could not verify branch association settings: {error}"
+        ) from error
+    options = tracker.get("ticketFlow", {})
+    return tracker, options
+
+
+def validate_pr_title(repo: Path, key: str, title: str) -> str:
+    from integrations.branch_convention import title_matches
+
+    _, options = association_options(repo)
+    template = options.get("prTitleTemplate")
+    if not re.fullmatch(KEY, key):
+        raise Refusal("Use the verified ticket key when checking a pull request title.")
+    if not title_matches(template, key, title):
+        message = (
+            f"Pull request title does not match the selected convention for {key}."
+        )
+        if options.get("prTitleMode") != "warn":
+            raise Refusal(message)
+        print(f"Warning: {message}", file=sys.stderr)
+        return ""
+    return "Title matches the selected convention."
+
+
+def tracker_identity(repo: Path, tracker: dict, ref: str) -> Identity:
+    from integrations.adapters import tracker_adapter
+    from integrations.tracker_bindings import read_tracker_item
+
+    adapter, scope = tracker_scope(repo, tracker)
+    item = read_tracker_item(tracker_adapter(tracker), ref)
+    return Identity(adapter, scope, label(item.id))
+
+
+def recover_primary_key(repo: Path, primary: Identity) -> str:
+    from integrations.adapters import tracker_adapter
+    from integrations.contracts import IntegrationError
+    from integrations.tracker_bindings import read_tracker_item
+
+    tracker, options = association_options(repo)
+    try:
+        if not options.get("enabled") or tracker_scope(repo, tracker) != (
+            primary.tracker,
+            primary.scope,
+        ):
+            raise Refusal(
+                "Restore the saved tracker before resolving its primary ticket."
+            )
+        item = read_tracker_item(tracker_adapter(tracker), primary.item)
+    except IntegrationError as error:
+        raise Refusal(
+            f"Could not recover the saved primary ticket key: {error}"
+        ) from error
+    if item.id != primary.item or not re.fullmatch(KEY, item.key):
+        raise Refusal("The configured tracker did not return the saved primary ticket.")
+    return item.key
+
+
+def remember_association(
+    repo: Path,
+    name: str,
+    related: tuple[str, ...] = (),
+    *,
+    allow_new: bool = False,
+    primary: str = "",
+    restoring: Ticket | None = None,
+) -> Association | None:
+    from integrations.contracts import IntegrationError
+
+    tracker, options = association_options(repo)
+    if not options.get("enabled"):
+        if primary:
+            raise Refusal("Enable ticket flow before reconciling a primary ticket.")
+        return None
+    remote = git(repo, "remote", "get-url", "origin")
+    repository = (
+        options.get("associationRepository") or sha256(remote.encode()).hexdigest()
+    )
+    if options.get("shareAssociations") and not options.get("associationRepository"):
+        raise Refusal("Set a repository identity before sharing branch associations.")
+
+    local = local_associations(repo)
+
+    def git_io(*args: str, input: str | None = None) -> str:
+        return run(repo, "git", *args, input=input).stdout.strip()
+
+    shared = read_shared(git_io) if options.get("shareAssociations") else None
+    branch_ref = f"refs/heads/{name}"
+    local_record = find(local, repository, branch_ref)
+    shared_record = find(shared.records, repository, branch_ref) if shared else None
+    selected = local_record or shared_record
+    if selected is None and not (allow_new or primary):
+        raise Refusal(
+            "No scoped branch association was found. Verify the primary ticket and "
+            "reconcile it with ticket-flow.py resume --primary TICKET."
+        )
+    saved_key = (local_record.primary_key if local_record else "") or (
+        shared_record.primary_key if shared_record else ""
+    )
+    if (
+        restoring is not None
+        and (restoring.work_item or restoring.merge)
+        and (selected is None or (saved_key and saved_key != restoring.primary_key))
+    ):
+        raise Refusal(
+            "Reconcile the saved child or delivery evidence with its original scoped "
+            "association before resuming."
+        )
+    if primary and not re.fullmatch(KEY, primary):
+        raise Refusal("Supply a valid tracker ticket key with --primary.")
+    try:
+        verified_primary = tracker_identity(repo, tracker, primary) if primary else None
+        if selected is not None and verified_primary not in (None, selected.primary):
+            raise Refusal(
+                "This branch has a different recorded association. Reconcile it before continuing."
+            )
+        seed = primary or configured_branch_key(repo, name)
+        if selected is None and not seed:
+            raise Refusal("Supply the verified tracker ticket with --primary TICKET.")
+        base = selected or Association(
+            label(repository),
+            branch_ref,
+            f"refs/heads/{source_branch(repo)}",
+            verified_primary or tracker_identity(repo, tracker, seed),
+            primary_key=seed,
+        )
+        if related and tracker_scope(repo, tracker) != (
+            base.primary.tracker,
+            base.primary.scope,
+        ):
+            raise Refusal("Restore the saved tracker before selecting related tickets.")
+        checked = tuple(tracker_identity(repo, tracker, ref) for ref in related)
+    except IntegrationError as error:
+        raise Refusal(f"Could not verify the ticket association: {error}") from error
+    proposed = replace(base, related=(*base.related, *checked))
+    updated = combine(local, proposed)
+
+    def push(*args: str) -> str | None:
+        try:
+            git_io(*args)
+        except (Refusal, OSError, subprocess.TimeoutExpired) as error:
+            return str(error)
+        return None
+
+    if shared is not None:
+        settled = claim_shared(git_io, push, shared, proposed)
+        verified = find(settled, repository, branch_ref)
+        assert verified is not None
+        updated = combine(updated, verified)
+    if encode(local) != encode(updated):
+        git(repo, "config", "--local", REGISTRY, encode(updated).rstrip("\n"))
+    return find(updated, repository, branch_ref)
+
+
+def require_work_branch(repo: Path, name: str) -> None:
+    if (
+        not valid_branch_ref(f"refs/heads/{name}")
+        or name.startswith("-")
+        or name == source_branch(repo)
+    ):
+        raise Refusal(
+            "Supply a valid ticket branch separate from the protected source branch."
+        )
+
+
+def start(
+    repo: Path,
+    name: str,
+    item: str = "",
+    related: tuple[str, ...] = (),
+    *,
+    primary: str = "",
+) -> str:
+    require_work_branch(repo, name)
+    check_branch(repo, name)
+    if not (primary or configured_branch_key(repo, name)):
+        raise Refusal("Supply the verified tracker ticket with --primary TICKET.")
+    require_resumed(repo, name)
     require_idle(repo, name)
-    selected = associated_ticket(repo, name, item)
+    selected = associated_ticket(repo, name, item, primary)
+    if related and not association_options(repo)[1].get("enabled"):
+        raise Refusal("Enable ticket flow before adding related branch associations.")
     if local_branch_exists(repo, name):
         raise Refusal(
             f"{name} already exists. Switch to it and run ticket-flow.py resume."
@@ -496,15 +988,24 @@ def start(repo: Path, name: str, item: str = "") -> str:
             f"{name} already exists on origin. Fetch and check out that branch, then run ticket-flow.py resume."
         )
     no_open_pr(repo)
-    if pending := dirty_ticket_checkout(repo) or unfinished_branch(repo, base):
+    if pending := dirty_ticket_checkout(repo):
         raise Refusal(
+            f"Preserve uncommitted work in {pending} before switching branches."
+        )
+    if pending := unfinished_branch(repo, base):
+        message = (
             f"Unfinished work: {pending}. Resume that ticket before starting another."
         )
+        if not one_ticket_warn(repo):
+            raise Refusal(message)
+        print(f"Warning: {message}", file=sys.stderr)
+    related_refs = (*related, selected) if selected else related
+    remember_association(repo, name, related_refs, allow_new=True, primary=primary)
     # Reserve the ticket before creating its branch. A failed checkout can be
     # retried through start when the reserved branch does not exist yet.
-    save(repo, Ticket(name, work_item=selected))
+    save(repo, ticket_for(repo, name, item=selected))
     git(repo, "switch", "-c", name, base)
-    return f"Registered {name} at {base}. Continue with /start-ticket {selected or Ticket(name).key} in the existing work session."
+    return f"Registered {name} at {base}. Continue with /start-ticket {selected or ticket_for(repo, name).key} in the existing work session."
 
 
 def select_ticket(repo: Path, item: str) -> str:
@@ -515,19 +1016,219 @@ def select_ticket(repo: Path, item: str) -> str:
     selected = associated_ticket(repo, ticket.branch, item)
     if not selected:
         raise Refusal("Supply the ticket to associate with the branch.")
-    save(repo, Ticket(ticket.branch, work_item=selected))
+    remember_association(repo, ticket.branch, (selected,))
+    save(repo, replace(ticket, work_item=selected))
     return f"Selected {selected} for {ticket.branch}."
 
 
-def resume(repo: Path) -> str:
+def pause_checkpoint(repo: Path, name: str | None = None) -> dict | None:
+    record = run(
+        repo, "git", "config", "--local", "--get", PAUSE_STATE, accepted=(0, 1)
+    )
+    latest = None if record.returncode == 1 else json.loads(record.stdout)
+    selected = (
+        latest
+        if name is None or (isinstance(latest, dict) and latest.get("branch") == name)
+        else records(repo, PAUSE_RECORDS).get(name)
+    )
+    if selected is None:
+        return None
+    match selected:
+        case {
+            "version": 1,
+            "branch": str(branch_name),
+            "tip": str(tip),
+            "status": status,
+        } as data if (
+            (name is None or branch_name == name)
+            and valid_branch_ref(f"refs/heads/{branch_name}")
+            and SHA.fullmatch(tip)
+            and status in ("paused", "resumed")
+        ):
+            return data
+        case _:
+            raise Refusal(
+                "The pause checkpoint is unreadable. Preserve it and reconcile the active session."
+            )
+
+
+def save_pause(repo: Path, checkpoint: dict) -> str:
+    prior = records(repo, PAUSE_RECORDS)
+    if prior or one_ticket_warn(repo):
+        latest = pause_checkpoint(repo)
+        saved = {
+            **prior,
+            **({latest["branch"]: latest} if latest else {}),
+            checkpoint["branch"]: checkpoint,
+        }
+        git(repo, "config", "--local", PAUSE_RECORDS, json.dumps(saved))
+    return git(repo, "config", "--local", PAUSE_STATE, json.dumps(checkpoint))
+
+
+def branch_associations(repo: Path, name: str) -> list[dict]:
+    return json.loads(
+        encode(
+            tuple(
+                row
+                for row in local_associations(repo)
+                if row.branch == f"refs/heads/{name}"
+            )
+        )
+    )["associations"]
+
+
+def pause(repo: Path, next_action: str, verification: str) -> str:
+    ticket = active(repo)
+    on_branch(repo, ticket.branch)
+    if ticket.merge:
+        raise Refusal("Delivery is already verified. Finish closeout before pausing.")
+    if pending_pause(repo, ticket.branch) is not None:
+        raise Refusal(
+            "This session is already paused. Resume it before taking a new checkpoint."
+        )
+    checkpoint = {
+        "version": 1,
+        "status": "paused",
+        "branch": ticket.branch,
+        "tip": git(repo, "rev-parse", "HEAD"),
+        "ticket": asdict(ticket),
+        "associations": branch_associations(repo, ticket.branch),
+        "session": run(repo, "harness", "session", "status").stdout.strip()
+        if (repo / ".harness" / "settings.json").is_file()
+        else ticket.key,
+        "inventory": git(
+            repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"
+        ).split("\0")[:-1],
+        "verification": verification,
+        "next_action": label(next_action),
+    }
+    save_pause(repo, checkpoint)
+    return f"Paused {ticket.key} in place on {ticket.branch}. Resume on this branch when ready."
+
+
+def pending_pause(repo: Path, name: str) -> dict | None:
+    checkpoint = pause_checkpoint(repo, name)
+    if checkpoint is not None and checkpoint["status"] == "paused":
+        return checkpoint
+    other = None if one_ticket_warn(repo) else pause_checkpoint(repo)
+    if other is not None and other["status"] == "paused":
+        raise Refusal(
+            f"Resume the paused branch {other['branch']} before starting other work."
+        )
+    return None
+
+
+def require_resumed(repo: Path, name: str) -> None:
+    if pending_pause(repo, name) is not None:
+        raise Refusal(
+            f"{name} is paused. Resume it before changing work or delivery state."
+        )
+
+
+def verify_paused_tracker(repo: Path, ticket: Ticket, saved: Association) -> None:
+    from integrations.config import load_config
+    from integrations.contracts import IntegrationError
+
+    try:
+        config = load_config(repo)
+        tracker = config.tracker
+        if not tracker.get("ticketFlow", {}).get("enabled"):
+            raise Refusal(
+                "Restore ticket-flow setup for the saved tracker, then retry resume."
+            )
+        if not config.tracking_enabled:
+            raise Refusal(
+                "Run /resume-tracker for the saved tracker, then retry resume."
+            )
+        if tracker_scope(repo, tracker) != (saved.primary.tracker, saved.primary.scope):
+            raise Refusal(
+                "The configured tracker differs from the paused association. "
+                "Restore the saved tracker and retry resume."
+            )
+        selected = tracker_identity(repo, tracker, ticket.key)
+    except IntegrationError as error:
+        raise Refusal(
+            f"Could not verify paused ticket {ticket.key}: {error} "
+            "Retry or repair the saved tracker configuration before resuming."
+        ) from error
+    eligible = (saved.primary, *saved.related) if ticket.work_item else (saved.primary,)
+    if selected not in eligible or (
+        saved.primary_key and saved.primary_key != ticket.primary_key
+    ):
+        raise Refusal(
+            "The paused ticket does not match its saved scoped association. "
+            "Reconcile it before resuming."
+        )
+
+
+def restore_paused_ticket(repo: Path, name: str, checkpoint: dict) -> Ticket | None:
+    recorded = checkpoint.get("associations", [])
+    if "associations" in checkpoint and branch_associations(repo, name) != recorded:
+        raise Refusal(
+            "The paused branch association changed. Reconcile it before resuming."
+        )
+    match checkpoint.get("ticket"):
+        case dict(data):
+            ticket = saved_ticket(name, data)
+        case None if not recorded and "ticket" not in checkpoint:
+            return None
+        case _:
+            raise Refusal("The pause checkpoint has no readable saved ticket.")
+    if ticket.merge:
+        raise Refusal(
+            "Reconcile the pause checkpoint with the saved delivery before resuming."
+        )
+    match recorded:
+        case []:
+            return ticket
+        case [row]:
+            verify_paused_tracker(repo, ticket, association(row))
+            return ticket
+        case _:
+            raise Refusal(
+                "Reconcile the paused branch's scoped association before resuming."
+            )
+
+
+def resume(repo: Path, accepted_tip: str | None = None, primary: str = "") -> str:
     name = branch(repo)
-    if not BRANCH.fullmatch(name):
-        raise Refusal("Switch to the existing ticket branch to resume its work.")
-    match current(repo):
-        case None:
-            save(repo, Ticket(name))
-        case Ticket(other) if other != name:
+    require_work_branch(repo, name)
+    checkpoint = pending_pause(repo, name)
+    if checkpoint is not None:
+        actual_tip = git(repo, "rev-parse", "HEAD")
+        if actual_tip != checkpoint["tip"] and actual_tip != accepted_tip:
+            raise Refusal(
+                f"{name} changed from {checkpoint['tip']} to {actual_tip} while paused. "
+                "Review the current tip before resuming with --accept-tip."
+            )
+    paused = restore_paused_ticket(repo, name, checkpoint) if checkpoint else None
+    bound = current(repo)
+    same_branch = bound is not None and bound.branch == name
+    warn = not same_branch and one_ticket_warn(repo)
+    match bound:
+        case Ticket(other) if other != name and not warn:
             raise Refusal(f"Finish {other} before resuming {name}.")
+        case Ticket(other) if other != name:
+            print(f"Warning: {other} remains unfinished.", file=sys.stderr)
+    saved = bound if same_branch else archived_ticket(repo, name) if warn else None
+    if paused is not None and saved is not None and paused != saved:
+        raise Refusal(
+            "The saved ticket changed while paused. Reconcile it before resuming."
+        )
+    restoring = paused or saved
+    claim = remember_association(repo, name, primary=primary, restoring=restoring)
+    ticket = restoring or ticket_for(repo, name)
+    reconciled = (
+        replace(ticket, primary_key=claim.primary_key)
+        if (claim and claim.primary_key)
+        else ticket
+    )
+    if reconciled != bound:
+        save(repo, reconciled)
+    if checkpoint is not None:
+        completed = {**checkpoint, "status": "resumed", "resumed_tip": actual_tip}
+        save_pause(repo, completed)
+        return f"Resumed {name}. Next action: {checkpoint.get('next_action', '')}"
     return f"Active ticket branch: {name}"
 
 
@@ -540,7 +1241,12 @@ def active(repo: Path) -> Ticket:
     return ticket
 
 
-def guard(repo: Path, name: str) -> str:
+def guard(repo: Path, name: str, *, small_edit: bool = False) -> str:
+    require_resumed(repo, name)
+    if small_edit and name != source_branch(repo):
+        raise Refusal(
+            "A bounded edit without a ticket must use the configured source branch."
+        )
     match current(repo):
         case Ticket(other) if other != name:
             raise Refusal(
@@ -550,7 +1256,9 @@ def guard(repo: Path, name: str) -> str:
             raise Refusal(
                 f"Delivery for {other} is verified. Finish its tracker and session closeout from the source branch."
             )
-        case None if (
+        case Ticket() if small_edit:
+            raise Refusal("An active ticket must be used for work on this checkout.")
+        case None if not small_edit and (
             run(
                 repo,
                 "git",
@@ -574,6 +1282,7 @@ def guard_merge(repo: Path, number: str) -> str:
         case None:
             return ""
         case Ticket(name):
+            require_resumed(repo, name)
             if not number.isdecimal():
                 raise Refusal(
                     f"Merge the active ticket {name} by PR number: gh pr merge <PR>."
@@ -607,31 +1316,142 @@ def main_checkout(repo: Path) -> Path:
             return repo
 
 
-def closeout(repo: Path, number: str) -> str:
-    ticket = active(repo)
-    clean(repo)
-    here = branch(repo)
-    if here not in (source_branch(repo), ticket.branch):
-        raise Refusal(f"Run closeout from {ticket.branch} or the source branch.")
-    tip = git(repo, "rev-parse", f"refs/heads/{ticket.branch}")
+def delivery_pr_record(
+    repo: Path, ticket: Ticket, number: str, tip: str
+) -> tuple[str, str, str, dict | None]:
     pr = github(repo, "view", number, "--json", PR_FIELDS)
     match pr_record(repo, pr):
         case (name, head, merge) if (name, head) == (ticket.branch, tip):
-            default_checkout = main_checkout(repo)
-            main = refresh(default_checkout)
-            if not ancestor(repo, merge, main):
-                raise Refusal(
-                    "The merge is missing from refreshed main. Keep the ticket active and confirm its delivery."
-                )
-            save(repo, Ticket(ticket.branch, merge, tip, ticket.work_item))
-            return (
-                f"Verified PR #{number} on refreshed main in {default_checkout}. "
-                f"Mark {ticket.key} Done, then run ticket-flow.py finish --done {ticket.key}."
-            )
+            return name, head, merge, None
+        case (name, head, merge) if (
+            isinstance(combined := combined_records(repo).get(ticket.branch), dict)
+            and combined.get("delivery_pr") == number
+            and combined.get("delivery_head") == head
+            and combined.get("merge") == merge
+        ):
+            return name, head, merge, combined
         case _:
             raise Refusal(
                 f"PR #{number} must be merged into the source branch from this repository at the current tip of {ticket.branch}."
             )
+
+
+def verify_delivery_landing(
+    repo: Path, ticket: Ticket, tip: str, merge: str, main: str, combined: dict | None
+) -> None:
+    if not ancestor(repo, merge, main):
+        raise Refusal(
+            "The merge is missing from refreshed main. Keep the ticket active and confirm its delivery."
+        )
+    if combined is not None and not combined_delivery(
+        repo, ticket.branch, tip, main, combined
+    ):
+        raise Refusal(
+            "The reviewed alternate delivery no longer contains the ticket's changes."
+        )
+
+
+def closeout(repo: Path, number: str) -> str:
+    ticket = active(repo)
+    require_resumed(repo, ticket.branch)
+    clean(repo)
+    if branch(repo) not in (source_branch(repo), ticket.branch):
+        raise Refusal(f"Run closeout from {ticket.branch} or the source branch.")
+    tip = git(repo, "rev-parse", f"refs/heads/{ticket.branch}")
+    _, head, merge, combined = delivery_pr_record(repo, ticket, number, tip)
+    default_checkout = main_checkout(repo)
+    main = refresh(default_checkout)
+    verify_delivery_landing(repo, ticket, tip, merge, main, combined)
+    save(
+        repo,
+        replace(
+            ticket,
+            merge=merge,
+            tip=tip,
+            reviewed_delivery_head=head if combined is not None else "",
+            delivery_pr=number,
+        ),
+    )
+    return (
+        f"Verified PR #{number} on refreshed main in {default_checkout}. "
+        f"Mark {ticket.key} Done, then run ticket-flow.py finish --done {ticket.key}."
+    )
+
+
+def landing_base(repo: Path, head: str, merge: str) -> str:
+    """Accept the merge parent or a commit that landed the full reviewed patch."""
+    parents = git(
+        repo, "--no-replace-objects", "rev-list", "--parents", "-n", "1", merge
+    )
+    match parents.split():
+        case [_, base, second] if second == head:
+            return base
+        case [_, base] if change_matches(
+            repo, head, base, ((base, False), (merge, True))
+        ):
+            return base
+        case _:
+            raise Refusal("The verified PR could not establish one exact landing base.")
+
+
+def read_github_landing(repo: Path, number: str) -> str:
+    """Read the saved closeout and recheck the same PR against the current origin."""
+    ticket = current(repo, recover=False)
+    if (
+        ticket is None
+        or number != ticket.delivery_pr
+        or branch(repo) not in (source_branch(repo), ticket.branch)
+    ):
+        raise Refusal("Run closeout for the selected ticket and exact merged PR first.")
+    require_resumed(repo, ticket.branch)
+    tip = git(repo, "rev-parse", f"refs/heads/{ticket.branch}")
+    name, head, merge, combined = delivery_pr_record(repo, ticket, number, tip)
+    if (tip, head, merge) != (
+        ticket.tip,
+        ticket.reviewed_delivery_head or ticket.tip,
+        ticket.merge,
+    ):
+        raise Refusal(
+            "The saved closeout no longer matches the ticket tip or merged PR."
+        )
+    destination = f"refs/heads/{source_branch(repo)}"
+    origin = git(repo, "ls-remote", "--exit-code", "origin", destination).split()
+    match origin:
+        case [main, ref] if ref == destination and SHA.fullmatch(main):
+            require_origin_commit(repo, main)
+        case _:
+            raise Refusal("The current origin destination could not be verified.")
+    verify_delivery_landing(repo, ticket, tip, merge, main, combined)
+    return json.dumps(
+        {
+            "repository": sha256(
+                git(repo, "remote", "get-url", "origin").encode()
+            ).hexdigest(),
+            "pullRequest": {"id": number, "sourceRef": f"refs/heads/{name}"},
+            "ticketBranch": ticket.branch,
+            "ticketTip": tip,
+            "reviewedSha": head,
+            "landedSha": merge,
+            "destination": destination,
+            "baseSha": landing_base(repo, head, merge),
+        },
+    )
+
+
+def require_origin_commit(repo: Path, main: str) -> None:
+    result = run(
+        repo,
+        "git",
+        "--no-replace-objects",
+        "cat-file",
+        "-e",
+        f"{main}^{{commit}}",
+        accepted=(0, 1, 128),
+    )
+    if result.returncode:
+        raise Refusal(
+            "The current origin commit is unavailable locally. Run git fetch origin and preview again."
+        )
 
 
 def close_bound_session(repo: Path, ticket: Ticket) -> None:
@@ -669,7 +1489,226 @@ def close_session(repo: Path, ticket: Ticket) -> None:
         git(repo, "switch", source_branch(repo))
 
 
-def finish(repo: Path, done: str) -> str:
+def verify_delivery_receipt(
+    repo: Path,
+    ticket: Ticket,
+    identity: Identity,
+    options: dict,
+    approval: str | None = None,
+    input_digest: str | None = None,
+) -> None:
+    verifier = options.get("receiptVerifier")
+    if verifier is None:
+        return
+    if (verifier["associationTracker"], verifier["associationScope"]) != (
+        identity.tracker,
+        identity.scope,
+    ):
+        raise Refusal(
+            "The receipt verifier is not bound to the saved tracker association."
+        )
+    result = run(repo, verifier["command"], *verifier["args"], "--id", identity.item)
+    match json.loads(result.stdout):
+        case {
+            "ok": True,
+            "value": {
+                "kind": "delivery-verified",
+                "id": selected,
+                "receiptRevision": str(revision),
+                "provider": provider,
+                "scope": scope,
+                "reviewedSha": reviewed,
+                "landedSha": landed,
+            },
+        } if (
+            selected == identity.item
+            and re.fullmatch(r"sha256:[a-f0-9]{64}", revision)
+            and (approval is None or revision == approval)
+            and (
+                input_digest is None
+                or json.loads(result.stdout)["value"].get("inputDigest") == input_digest
+            )
+            and (provider, scope) == (verifier["provider"], verifier["scope"])
+            and bool(ticket.tip)
+            and bool(ticket.merge)
+            and (reviewed, landed)
+            == (ticket.reviewed_delivery_head or ticket.tip, ticket.merge)
+        ):
+            return
+        case _:
+            raise Refusal(
+                "The selected ticket's scoped delivery receipt could not be verified."
+            )
+
+
+def verify_tracker_done(
+    repo: Path,
+    ticket: Ticket,
+    approval: str | None = None,
+    input_digest: str | None = None,
+) -> None:
+    tracker, options = association_options(repo)
+    records = branch_associations(repo, ticket.branch)
+    if not options.get("enabled") and records:
+        raise Refusal("Restore the saved tracker association before finishing.")
+    if not options.get("enabled"):
+        return
+    from integrations.adapters import tracker_adapter
+    from integrations.contracts import IntegrationError, LogicalState
+    from integrations.tracker_bindings import read_tracker_item
+    from policy.parent_completion import check_parent_completion
+
+    try:
+        identity = tracker_identity(repo, tracker, ticket.key)
+        scoped = asdict(identity)
+        if len(records) != 1 or scoped not in (
+            records[0]["primary"],
+            *records[0]["related"],
+        ):
+            raise Refusal(
+                "The selected ticket does not match the saved scoped association."
+            )
+        adapter = tracker_adapter(tracker)
+        item = read_tracker_item(adapter, ticket.key)
+        if item.id != identity.item or item.state != LogicalState.DONE:
+            raise Refusal(f"Read back {ticket.key} as Done before finishing.")
+        parent_decision = check_parent_completion(adapter, item)
+        if parent_decision.is_denied():
+            raise Refusal(
+                parent_decision.reason or "Parent completion could not be verified."
+            )
+        verify_delivery_receipt(repo, ticket, identity, options, approval, input_digest)
+    except IntegrationError as error:
+        raise Refusal(f"Could not verify the selected ticket state: {error}") from error
+
+
+def delivery_input(input_path: Path) -> tuple[bytes, dict, str]:
+    from scripts.integrations.contracts import IntegrationError
+    from scripts.integrations.story_delivery import _input
+    from scripts.integrations.story_ready import digest
+
+    try:
+        raw = input_path.read_bytes()
+        if len(raw) > 1024 * 1024:
+            raise Refusal("Delivery input exceeds the size limit.")
+        data = json.loads(raw)
+        return raw, data, digest(_input(data))
+    except (OSError, ValueError, IntegrationError) as error:
+        raise Refusal(f"Could not read the exact delivery input: {error}") from error
+
+
+def complete_delivery(
+    repo: Path, ticket: Ticket, input_path: Path, approval: str
+) -> None:
+    """Run configured delivery once, then read the exact ticket and receipt back."""
+    tracker, options = association_options(repo)
+    verifier, completion = (
+        options.get("receiptVerifier"),
+        options.get("completionCommand"),
+    )
+    if (
+        not options.get("enabled")
+        or not isinstance(verifier, dict)
+        or not isinstance(completion, dict)
+    ):
+        raise Refusal(
+            "Configure the scoped completion command and receipt verifier before automatic closeout."
+        )
+    from integrations.contracts import IntegrationError
+
+    try:
+        identity = tracker_identity(repo, tracker, ticket.key)
+    except IntegrationError as error:
+        raise Refusal(
+            f"Could not verify the selected ticket before delivery: {error}"
+        ) from error
+    records = branch_associations(repo, ticket.branch)
+    if len(records) != 1 or asdict(identity) not in (
+        records[0]["primary"],
+        *records[0]["related"],
+    ):
+        raise Refusal(
+            "The selected ticket does not match the saved scoped association."
+        )
+    if (identity.tracker, identity.scope) != (
+        verifier["associationTracker"],
+        verifier["associationScope"],
+    ):
+        raise Refusal(
+            "The receipt verifier is not bound to the saved tracker association."
+        )
+    from integrations.adapters import tracker_adapter
+    from integrations.contracts import LogicalState
+    from integrations.tracker_bindings import read_tracker_item
+    from policy.parent_completion import check_parent_completion
+
+    try:
+        adapter = tracker_adapter(tracker)
+        item = read_tracker_item(adapter, ticket.key)
+    except IntegrationError as error:
+        raise Refusal(
+            f"Could not read the selected ticket before delivery: {error}"
+        ) from error
+    if item.id != identity.item or item.state != LogicalState.IN_PROGRESS:
+        raise Refusal(
+            "The selected ticket is not In Progress; reconcile its existing state before delivery."
+        )
+    raw, data, input_digest = delivery_input(input_path)
+    if not re.fullmatch(r"sha256:[a-f0-9]{64}", approval):
+        raise Refusal("Supply the approved delivery input and exact approval digest.")
+    if not isinstance(data, dict) or (
+        data.get("id"),
+        data.get("reviewedSha"),
+        data.get("landedSha"),
+    ) != (identity.item, ticket.reviewed_delivery_head or ticket.tip, ticket.merge):
+        raise Refusal(
+            "Delivery input does not match the selected ticket, branch tip and verified merge."
+        )
+    review = data.get("review")
+    if not isinstance(review, str):
+        raise Refusal("Supply the exact requirements review for parent completion.")
+    try:
+        parent_decision = check_parent_completion(adapter, item)
+    except IntegrationError as error:
+        raise Refusal(
+            f"Could not verify the parent completion policy: {error}"
+        ) from error
+    if parent_decision.is_denied():
+        raise Refusal(
+            parent_decision.reason or "Parent completion could not be verified."
+        )
+    with tempfile.TemporaryDirectory(prefix="codex-workflow-delivery-") as directory:
+        snapshot = Path(directory) / "input.json"
+        snapshot.write_bytes(raw)
+        try:
+            run(
+                repo,
+                completion["command"],
+                *completion["args"],
+                "--input",
+                str(snapshot),
+                "--approve-digest",
+                approval,
+            )
+        except (Refusal, OSError, subprocess.TimeoutExpired) as error:
+            try:
+                verify_tracker_done(repo, ticket, approval, input_digest)
+            except (
+                Refusal,
+                OSError,
+                ValueError,
+                subprocess.TimeoutExpired,
+            ) as readback_error:
+                raise Refusal(
+                    f"Delivery outcome is unconfirmed; read the same ticket and receipt before retrying: {error}"
+                ) from readback_error
+            return
+    verify_tracker_done(repo, ticket, approval, input_digest)
+
+
+def finish(
+    repo: Path, done: str, input_path: Path | None = None, approval: str | None = None
+) -> str:
     ticket = active(repo)
     if done != ticket.key or not ticket.merge:
         raise Refusal(
@@ -687,13 +1726,42 @@ def finish(repo: Path, done: str) -> str:
         raise Refusal(
             "The verified delivery is no longer on the source branch. Investigate before clearing the active ticket."
         )
+    if ticket.reviewed_delivery_head and not combined_delivery(
+        repo, ticket.branch, ticket.tip, main, combined_records(repo).get(ticket.branch)
+    ):
+        raise Refusal(
+            "The reviewed alternate delivery no longer contains the ticket's changes."
+        )
+    if (input_path is None) != (approval is None):
+        raise Refusal("Supply both the delivery input and its approved digest.")
+    if input_path is not None and approval is not None:
+        _, options = association_options(repo)
+        if (
+            not options.get("enabled")
+            or not options.get("completionCommand")
+            or not options.get("receiptVerifier")
+        ):
+            raise Refusal(
+                "Configure the scoped completion command and receipt verifier before automatic closeout."
+            )
+        _, _, input_digest = delivery_input(input_path)
+        try:
+            verify_tracker_done(repo, ticket, approval, input_digest)
+        except Refusal:
+            complete_delivery(repo, ticket, input_path, approval)
+    else:
+        verify_tracker_done(repo, ticket)
     # Harness sessions are branch-bound, so close the existing session from its
     # ticket branch after the agent has marked the ticket Done.
     close_session(default_checkout, ticket)
     on_branch(default_checkout, source_branch(repo))
     synchronized(default_checkout)
+    clean(default_checkout)
     save(repo, None)
-    return f"{ticket.key} closed. Main is current in {default_checkout}. The next ticket can start there."
+    return (
+        f"{ticket.key} closed. {source_branch(repo)} is current in {default_checkout}. "
+        f"The next ticket can start there. Offer cleanup of {ticket.branch} under the project's deletion policy."
+    )
 
 
 def main() -> int:
@@ -702,13 +1770,35 @@ def main() -> int:
     starter = commands.add_parser("start")
     starter.add_argument("branch")
     starter.add_argument("--ticket", default="", metavar="TICKET")
-    commands.add_parser("resume")
+    starter.add_argument("--primary", default="", metavar="TICKET")
+    starter.add_argument("--related", action="append", default=[])
+    pausing = commands.add_parser("pause")
+    pausing.add_argument("--next", required=True, dest="next_action")
+    pausing.add_argument("--verification", default="")
+    resuming = commands.add_parser("resume")
+    resuming.add_argument("--accept-tip")
+    resuming.add_argument(
+        "--primary",
+        default="",
+        metavar="TICKET",
+        help="Reconcile a missing scoped branch association.",
+    )
     commands.add_parser("select").add_argument("ticket")
     commands.add_parser("key")
+    commands.add_parser("branch-key").add_argument("branch")
+    commands.add_parser("match-branch-name").add_argument("branch")
+    commands.add_parser("check-branch").add_argument("branch")
+    title_check = commands.add_parser("check-pr-title")
+    title_check.add_argument("--key", required=True)
+    title_check.add_argument("--title", required=True)
     commands.add_parser("closeout").add_argument("pr", type=int)
-    commands.add_parser("finish").add_argument(
-        "--done", required=True, metavar="TICKET"
+    commands.add_parser("read-github-landing", help=argparse.SUPPRESS).add_argument(
+        "pr", type=int
     )
+    finish_parser = commands.add_parser("finish")
+    finish_parser.add_argument("--done", required=True, metavar="TICKET")
+    finish_parser.add_argument("--delivery-input", type=Path)
+    finish_parser.add_argument("--approve-digest")
     combined = commands.add_parser(
         "record-combined",
         help="Record independently reviewed combined delivery evidence.",
@@ -719,17 +1809,30 @@ def main() -> int:
     combined.add_argument("--reviewed-source", required=True, metavar="SHA")
     combined.add_argument("--reviewed-delivery", required=True, metavar="SHA")
     commands.add_parser("guard", help=argparse.SUPPRESS).add_argument("branch")
+    commands.add_parser("guard-small-edit", help=argparse.SUPPRESS).add_argument(
+        "branch"
+    )
     commands.add_parser("guard-merge", help=argparse.SUPPRESS).add_argument(
         "pr", nargs="?", default=""
     )
     args = parser.parse_args()
     actions: dict[str, Callable[[Path], str]] = {
-        "start": lambda repo: start(repo, args.branch, args.ticket),
-        "resume": resume,
+        "start": lambda repo: start(
+            repo, args.branch, args.ticket, tuple(args.related), primary=args.primary
+        ),
+        "pause": lambda repo: pause(repo, args.next_action, args.verification),
+        "resume": lambda repo: resume(repo, args.accept_tip, args.primary),
         "select": lambda repo: select_ticket(repo, args.ticket),
         "key": lambda repo: active(repo).key,
+        "branch-key": lambda repo: require_branch_key(repo, args.branch),
+        "match-branch-name": lambda repo: match_branch_name(repo, args.branch),
+        "check-branch": lambda repo: check_branch(repo, args.branch),
+        "check-pr-title": lambda repo: validate_pr_title(repo, args.key, args.title),
         "closeout": lambda repo: closeout(repo, str(args.pr)),
-        "finish": lambda repo: finish(repo, args.done),
+        "read-github-landing": lambda repo: read_github_landing(repo, str(args.pr)),
+        "finish": lambda repo: finish(
+            repo, args.done, args.delivery_input, args.approve_digest
+        ),
         "record-combined": lambda repo: record_combined(
             repo,
             args.branch,
@@ -739,11 +1842,22 @@ def main() -> int:
             args.reviewed_delivery,
         ),
         "guard": lambda repo: guard(repo, args.branch),
+        "guard-small-edit": lambda repo: guard(repo, args.branch, small_edit=True),
         "guard-merge": lambda repo: guard_merge(repo, args.pr),
     }
     try:
         repo = Path(git(Path.cwd(), "rev-parse", "--show-toplevel"))
-        if args.action in ("guard", "guard-merge"):
+        if args.action in (
+            "branch-key",
+            "match-branch-name",
+            "check-branch",
+            "read-github-landing",
+            "check-pr-title",
+        ):
+            if message := actions[args.action](repo):
+                print(message)
+            return 0
+        if args.action in ("guard", "guard-small-edit", "guard-merge"):
             actions[args.action](repo)
             return 0
         with serialized(repo):

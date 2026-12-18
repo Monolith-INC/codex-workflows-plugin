@@ -18,10 +18,14 @@ class CompletionGuardTests(TestCase):
             workspace_root="/project",
             branch="feature/FEATURE-1-example",
         )
-        self.parent = SimpleNamespace(id="FEATURE-1", key="FEATURE-1", parent_id=None)
-        self.child = SimpleNamespace(id="STORY-1", key="STORY-1", parent_id="FEATURE-1")
+        self.parent = SimpleNamespace(
+            id="FEATURE-1", key="FEATURE-1", parent_id=None, provider_data={}
+        )
+        self.child = SimpleNamespace(
+            id="STORY-1", key="STORY-1", parent_id="FEATURE-1", provider_data={}
+        )
         self.unrelated = SimpleNamespace(
-            id="STORY-2", key="STORY-2", parent_id="FEATURE-2"
+            id="STORY-2", key="STORY-2", parent_id="FEATURE-2", provider_data={}
         )
         self.artifacts = {
             "FEATURE-1": [],
@@ -35,6 +39,8 @@ class CompletionGuardTests(TestCase):
             ],
         }
         self.tracker = SimpleNamespace(
+            config={},
+            list_children=lambda _: (),
             resolve_branch_key=lambda _: "FEATURE-1",
             get_work_item=lambda ref: {
                 "FEATURE-1": self.parent,
@@ -49,6 +55,7 @@ class CompletionGuardTests(TestCase):
         with (
             patch("scripts.hook_runtime.load_config", return_value=config),
             patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch("scripts.hook_runtime.scoped_branch_item", return_value=None),
             patch(
                 "scripts.hook_runtime._selected_ticket",
                 return_value="STORY-1" if selected else None,
@@ -56,6 +63,31 @@ class CompletionGuardTests(TestCase):
         ):
             return evaluate_event(
                 self.event, {"arguments": {"ref": ref, "state": "done"}}
+            )
+
+    def test_scoped_binding_enforces_the_exact_selected_item_without_a_name_key(self):
+        self.artifacts["FEATURE-1"] = self.artifacts["STORY-1"]
+        config = SimpleNamespace(tracking_enabled=True, tracker={})
+        event = CanonicalToolEvent(
+            client="codex",
+            tool_name="tracker_transition_work_item",
+            workspace_root="/project",
+            branch="any-valid-branch",
+        )
+        with (
+            patch("scripts.hook_runtime.load_config", return_value=config),
+            patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch("scripts.hook_runtime.scoped_branch_item", return_value=self.child),
+        ):
+            self.assertTrue(
+                evaluate_event(
+                    event, {"tool_input": {"ref": "STORY-1", "state": "done"}}
+                ).allowed
+            )
+            self.assertTrue(
+                evaluate_event(
+                    event, {"tool_input": {"ref": "FEATURE-1", "state": "done"}}
+                ).is_denied()
             )
 
     def test_child_evidence_is_checked_instead_of_parent(self):
@@ -80,6 +112,7 @@ class CompletionGuardTests(TestCase):
         with (
             patch("scripts.hook_runtime.load_config", return_value=config),
             patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch("scripts.hook_runtime.scoped_branch_item", return_value=None),
             patch("scripts.hook_runtime._selected_ticket", return_value=""),
         ):
             result = evaluate_event(
@@ -92,6 +125,7 @@ class CompletionGuardTests(TestCase):
         with (
             patch("scripts.hook_runtime.load_config", return_value=config),
             patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch("scripts.hook_runtime.scoped_branch_item", return_value=None),
             patch(
                 "scripts.hook_runtime._selected_ticket",
                 side_effect=OSError("retry with the current record"),
@@ -122,6 +156,7 @@ class WorkContextTests(TestCase):
         with (
             patch("scripts.hook_runtime.load_config", return_value=config),
             patch("scripts.hook_runtime.tracker_adapter", return_value=self.tracker),
+            patch("scripts.hook_runtime.scoped_branch_item", return_value=None),
             patch("scripts.hook_runtime._selected_ticket", return_value="STORY-1"),
         ):
             result = _evaluate_work_context(self.event)

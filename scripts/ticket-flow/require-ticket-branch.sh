@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Claude Code PreToolUse hook for the project rules:
-#   1. work only on a ticket branch: <category>/<ticket-key>-<slug>
+# Shared shell safeguard for the project rules:
+#   1. use a verified ticket branch or a bounded edit explicitly allowed by policy
 #   2. start new ticket branches through ticket-flow.py and finish the active ticket first
 #   5. push or open a pull request only after HEAD passed review
-#   6. the pull request title starts with the ticket key
+#   6. apply the configured pull request title convention
 #   7. merge only while the owner's approval stands (git config workflow.mergeApproval)
 #   9. plan, spec and design markdown files live in docs/work-items/
 #  10. implementation changes pass the configured checks before push or pull request
@@ -22,6 +22,10 @@ tool=$(jq -r '.tool_name // ""' <<<"$input") || block "the workflow hook could n
 project_common=$(git -C "$project" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 flow="$(cd "$(dirname "$0")" && pwd)/ticket-flow.py"
 inventory_guard="$(cd "$(dirname "$0")" && pwd)/inventory-guard.py"
+
+# Only the normalized host validator supplies this exact path.
+small_edit_target=""
+[[ ${1:-} == --small-edit ]] && small_edit_target=${2:-}
 
 # checkout_of <dir>: prints the checkout root when <dir> belongs to this project.
 checkout_of() {
@@ -44,6 +48,9 @@ case $tool in
     # docs/work-items/ or docs/plans/. Existing files can still be edited.
     raw_rel=${path#"$repo"/}; [[ $raw_rel == /* ]] && raw_rel=${path#"$project"/}   # repo path may be symlink-resolved
     edits_path=$raw_rel
+    if [ -n "$small_edit_target" ] && [ "$path" = "$small_edit_target" ]; then
+      small_edit=y
+    fi
     rel=$(tr '[:upper:]' '[:lower:]' <<<"$raw_rel")
     name=$(basename "$rel")
     approved_plan=""
@@ -62,8 +69,6 @@ case $tool in
     [[ $command =~ ${start}gh[[:space:]]+pr[[:space:]]+create${end} ]] && creates=y
     [[ $command =~ ${start}gh[[:space:]]+pr[[:space:]]+merge${end} ]] && merges=y
     branch_create="^[[:space:]]*git${git_opts}[[:space:]]+(switch|checkout|worktree[[:space:]]+add)[[:space:]]+(.*)"
-    new_flag='(^|[[:space:]])(-[cCbB]|--create|--force-create)[[:space:]=]+'
-    ticket_ref='[a-z][a-z0-9-]*/(([A-Z][A-Z0-9]*-)?[0-9]+)-[a-zA-Z0-9_-]+'
     # Check each simple command so "switch main && switch -c ..." is covered too.
     while IFS= read -r branch_args; do
       [[ $branch_args =~ ^[[:space:]]*git${git_opts}[[:space:]] ]] || continue
@@ -74,10 +79,17 @@ case $tool in
         [[ $c == /* ]] && branch_dir=$c || branch_dir=$branch_dir/$c
       fi
       checkout_of "$branch_dir" >/dev/null || continue
-      if [[ $branch_args =~ $ticket_ref ]]; then
-        destination=${BASH_REMATCH[0]}
-        if { [[ $branch_args =~ $branch_create ]] && [[ ${BASH_REMATCH[3]} =~ $new_flag ]]; } \
-          || [[ $branch_args =~ [[:space:]]branch[[:space:]]+(-[fF][[:space:]]+)?[\"\']?[a-z][a-z0-9-]*/ ]]; then
+      custom_create="(^|[[:space:]])(-[cCbB]|--create|--force-create)[[:space:]=]+[\"']?([A-Za-z0-9_./-]+)[\"']?($|[[:space:]])"
+      if [[ $branch_args =~ $branch_create ]] && [[ ${BASH_REMATCH[3]} =~ $custom_create ]]; then
+        destination=${BASH_REMATCH[3]}
+        if (cd "$branch_dir" && python3 -B "$flow" match-branch-name "$destination" >/dev/null 2>&1); then
+          block "start $destination from the source branch with: python3 \"$flow\" start $destination"
+        fi
+      fi
+      named_branch="^[[:space:]]*git${git_opts}[[:space:]]+branch[[:space:]]+(-[fF][[:space:]]+)?[\"']?([A-Za-z0-9_./-]+)[\"']?($|[[:space:]])"
+      if [[ $branch_args =~ $named_branch ]]; then
+        destination=${BASH_REMATCH[3]}
+        if (cd "$branch_dir" && python3 -B "$flow" match-branch-name "$destination" >/dev/null 2>&1); then
           block "start $destination from the source branch with: python3 \"$flow\" start $destination"
         fi
       fi
@@ -108,19 +120,24 @@ if [ -z "$branch" ]; then
   [ -z "${publishes:-}" ] || block "push and open pull requests from the ticket branch, not a detached HEAD."
   exit 0
 fi
-[[ $branch =~ ^[a-z][a-z0-9-]*/(([A-Z][A-Z0-9]*-)?[0-9]+)-.+ ]] \
-  || block "branch '$branch' is not a ticket branch. Start one with python3 \"$flow\" start <category>/<ticket-key>-<slug>"
-key=${BASH_REMATCH[1]}
-
-(cd "$repo" && python3 -B "$flow" guard "$branch") || exit 2
-selected_key=$(cd "$repo" && python3 -B "$flow" key 2>/dev/null) && key=$selected_key
+if [ -z "${small_edit:-}" ]; then
+  if ! key=$(cd "$repo" && python3 -B "$flow" branch-key "$branch" 2>&1); then
+    printf '%s\n' "$key" >&2
+    block "branch '$branch' has no verified ticket association. Use an existing ticket or create one, then start its branch with python3 \"$flow\" start <branch>"
+  fi
+  (cd "$repo" && python3 -B "$flow" check-branch "$branch") || exit 2
+  (cd "$repo" && python3 -B "$flow" guard "$branch") || exit 2
+  selected_key=$(cd "$repo" && python3 -B "$flow" key 2>/dev/null) && key=$selected_key
+else
+  (cd "$repo" && python3 -B "$flow" guard-small-edit "$branch") || exit 2
+fi
 if [ -n "${edits_path:-}" ] && [ -f "$inventory_guard" ]; then
-  (cd "$repo" && python3 -B "$inventory_guard" check --branch "$branch" --path "$edits_path") || exit 2
+  (cd "$repo" && python3 -B "$inventory_guard" check --branch "$branch" --path "$edits_path" --mode "${WORKFLOW_SCOPE_MODE:-block}") || exit 2
 fi
 if [ -n "${commits:-}" ] && [ -f "$inventory_guard" ]; then
   while IFS= read -r staged_path; do
     [ -n "$staged_path" ] || continue
-    (cd "$repo" && python3 -B "$inventory_guard" check --branch "$branch" --path "$staged_path") || exit 2
+    (cd "$repo" && python3 -B "$inventory_guard" check --branch "$branch" --path "$staged_path" --mode "${WORKFLOW_SCOPE_MODE:-block}") || exit 2
   done < <(git -C "$repo" diff --cached --name-only)
 fi
 
@@ -138,7 +155,7 @@ if [ -n "${publishes:-}" ]; then
   if [ -f "$inventory_guard" ] && [ -n "$main" ]; then
     while IFS= read -r diff_path; do
       [ -n "$diff_path" ] || continue
-      (cd "$repo" && python3 -B "$inventory_guard" check --branch "$branch" --path "$diff_path") || exit 2
+      (cd "$repo" && python3 -B "$inventory_guard" check --branch "$branch" --path "$diff_path" --mode "${WORKFLOW_SCOPE_MODE:-block}") || exit 2
     done < <(git -C "$repo" diff --name-only "$main...HEAD")
   fi
   head=$(git -C "$repo" rev-parse HEAD)
@@ -157,7 +174,7 @@ fi
 if [ -n "${creates:-}" ]; then
   title_re="[[:space:]](--title|-t)(=|[[:space:]]+)(\"([^\"]*)\"|'([^']*)'|([^[:space:]]+))"
   [[ $command =~ $title_re ]] && title=${BASH_REMATCH[4]}${BASH_REMATCH[5]}${BASH_REMATCH[6]}
-  [[ ${title:-} =~ ^${key}([^0-9]|$) ]] \
-    || block "open the pull request with --title starting with the ticket key: gh pr create --title \"$key: <summary>\""
+  (cd "$repo" && python3 -B "$flow" check-pr-title --key "$key" --title "${title:-}" >/dev/null) \
+    || block "open the pull request with a title matching the selected convention for $key"
 fi
 exit 0

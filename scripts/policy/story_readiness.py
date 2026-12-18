@@ -1,0 +1,225 @@
+"""Pure validation of requirement coverage by a Story's exact child tasks."""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+from collections.abc import Sequence
+from hashlib import sha256
+
+from integrations.contracts import ArtifactRef, LogicalState, WorkItem, WorkItemKind
+from policy.events import PolicyDecision
+
+_REQUIREMENT = re.compile(r"^\s*(?:[-*]\s+)?([A-Z][A-Z0-9-]+-[0-9]+)\s*:")
+_REVISION = re.compile(r"^sha256:[a-f0-9]{64}$")
+DEFAULT_CHECKPOINT_KINDS = {
+    "activation": "workflow-activation-checkpoint",
+    "ready": "workflow-ready-checkpoint",
+    "start": "workflow-start-checkpoint",
+    "delivery": "workflow-delivery-checkpoint",
+    "readyTitle": "Story Ready evidence",
+    "startTitle": "Implementation start evidence",
+}
+
+
+def inventory_decision(files: Sequence[tuple[str, str]]) -> PolicyDecision:
+    """Require a nonempty, unique, confined file inventory."""
+    paths = tuple(path for path, _ in files)
+    valid = all(
+        path.strip()
+        and not path.startswith(("/", "\\"))
+        and not re.match(r"^[A-Za-z]:", path)
+        and not any(part in (".", "..", ".git") for part in re.split(r"[/\\]", path))
+        and not any(char in path for char in "\r\n\0")
+        and action in ("create", "modify", "delete")
+        for path, action in files
+    )
+    normalized = tuple(posixpath.normpath(path) for path in paths)
+    match (bool(files), valid, len(normalized) == len(set(normalized))):
+        case (True, True, True):
+            return PolicyDecision.allow()
+        case _:
+            return PolicyDecision.deny(
+                "Supply a nonempty, unique, project-relative file inventory."
+            )
+
+
+def artifact_content(artifact: ArtifactRef) -> str | None:
+    data = artifact.provider_data
+    nested = data.get("provider_data")
+    direct = data.get("content")
+    content = (
+        direct
+        if isinstance(direct, str)
+        else (nested.get("content") if isinstance(nested, dict) else None)
+    )
+    return content if isinstance(content, str) else None
+
+
+def required_artifacts_decision(
+    artifacts: Sequence[ArtifactRef], revisions: dict[str, str]
+) -> PolicyDecision:
+    """Validate the exact three named specifications and their content digests."""
+    kinds = ("requirements", "implementation-plan", "tech-spec")
+    matches = tuple(
+        tuple(
+            a for a in artifacts if a.kind == kind and a.revision == revisions.get(kind)
+        )
+        for kind in kinds
+    )
+    match all(len(group) == 1 for group in matches):
+        case False:
+            return PolicyDecision.deny(
+                "A required specification is missing or ambiguous."
+            )
+        case True:
+            contents = tuple(artifact_content(group[0]) for group in matches)
+            return (
+                PolicyDecision.allow()
+                if all(
+                    bool(content and content.strip())
+                    and bool(group[0].title.strip())
+                    and "sha256:" + sha256(content.encode()).hexdigest()
+                    == revisions.get(kind)
+                    for kind, content, group in zip(
+                        kinds, contents, matches, strict=True
+                    )
+                )
+                else PolicyDecision.deny(
+                    "A specification's content does not match its revision."
+                )
+            )
+
+
+def coverage_decision(
+    story_id: str,
+    requirements: str,
+    children: Sequence[WorkItem],
+    coverage: Sequence[tuple[str, str]],
+) -> PolicyDecision:
+    """Require each named requirement and each exact child task to be covered."""
+    ids = tuple(
+        match.group(1)
+        for line in requirements.splitlines()
+        if (match := _REQUIREMENT.match(line))
+    )
+    tasks = tuple(child.id for child in children)
+    mapped_requirements = tuple(requirement for requirement, _ in coverage)
+    mapped_tasks = tuple(task for _, task in coverage)
+    match (
+        bool(ids),
+        len(ids) == len(set(ids)),
+        bool(children),
+        len(tasks) == len(set(tasks)),
+        all(
+            child.kind == WorkItemKind.TASK and child.parent_id == story_id and child.id
+            for child in children
+        ),
+        set(ids) == set(mapped_requirements),
+        set(tasks) == set(mapped_tasks),
+    ):
+        case (True, True, True, True, True, True, True):
+            return PolicyDecision.allow()
+        case _:
+            return PolicyDecision.deny(
+                "Map every named requirement to the exact Story's child tasks."
+            )
+
+
+def valid_activity(
+    story: WorkItem, artifact: ArtifactRef, kinds: dict[str, str]
+) -> bool:
+    content = artifact_content(artifact)
+    try:
+        record = json.loads(content) if content is not None else None
+    except ValueError:
+        return False
+    return (
+        artifact.kind == kinds["activation"]
+        and bool(_REVISION.fullmatch(artifact.revision))
+        and isinstance(record, dict)
+        and record.get("id") == story.id
+        and isinstance(record.get("originId"), str)
+        and bool(record["originId"].strip())
+    )
+
+
+def activation_precedes_start(
+    story: WorkItem, artifacts: Sequence[ArtifactRef], kinds: dict[str, str]
+) -> bool:
+    """Recognize a valid activation marker with no Start for the active Ready receipt."""
+
+    ready = tuple(a for a in artifacts if a.kind == kinds["ready"])
+    revision = ready[-1].revision if ready else None
+    return any(
+        valid_activity(story, artifact, kinds) for artifact in artifacts
+    ) and not any(
+        artifact.kind == kinds["start"] and artifact.revision == revision
+        for artifact in artifacts
+    )
+
+
+def ready_prerequisites_decision(
+    story: WorkItem,
+    artifacts: Sequence[ArtifactRef],
+    children: Sequence[WorkItem],
+    revisions: dict[str, str],
+    files: Sequence[tuple[str, str]],
+    coverage: Sequence[tuple[str, str]],
+    kinds: dict[str, str] = DEFAULT_CHECKPOINT_KINDS,
+) -> PolicyDecision:
+    """Assess a snapshot; guarded persistence must recheck its exact evidence."""
+    match (story.kind, story.state, activation_precedes_start(story, artifacts, kinds)):
+        case (WorkItemKind.USER_STORY, LogicalState.BACKLOG | LogicalState.READY, _):
+            pass
+        case (WorkItemKind.USER_STORY, LogicalState.IN_PROGRESS, True):
+            pass
+        case _:
+            return PolicyDecision.deny("Select a Story in Backlog or Ready.")
+    specs = required_artifacts_decision(artifacts, revisions)
+    if specs.is_denied():
+        return specs
+    inventory = inventory_decision(files)
+    if inventory.is_denied():
+        return inventory
+    requirements = next(
+        a
+        for a in artifacts
+        if a.kind == "requirements" and a.revision == revisions["requirements"]
+    )
+    return coverage_decision(
+        story.id, artifact_content(requirements) or "", children, coverage
+    )
+
+
+def assess_tracker_coverage(
+    adapter, ref: str, revision: str, coverage: Sequence[tuple[str, str]]
+) -> PolicyDecision:
+    """Read the selected Story and exact requirements before evaluating coverage."""
+    from integrations.tracker_bindings import read_tracker_children, read_tracker_item
+
+    story = read_tracker_item(adapter, ref)
+    if story.kind != WorkItemKind.USER_STORY:
+        return PolicyDecision.deny("Select an existing Story.")
+    artifacts = tuple(adapter.list_artifacts(story.id, "requirements"))
+    matches = tuple(
+        artifact
+        for artifact in artifacts
+        if artifact.kind == "requirements" and artifact.revision == revision
+    )
+    if len(matches) != 1:
+        return PolicyDecision.deny(
+            "The exact requirements artifact is missing or ambiguous."
+        )
+    content = artifact_content(matches[0])
+    if (
+        not isinstance(content, str)
+        or "sha256:" + sha256(content.encode()).hexdigest() != revision
+    ):
+        return PolicyDecision.deny(
+            "The requirements artifact content does not match its revision."
+        )
+    return coverage_decision(
+        story.id, content, read_tracker_children(adapter, story), coverage
+    )

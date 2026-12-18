@@ -206,6 +206,14 @@ def discover_provider_capabilities(
         TRACKER_BINDING_CANDIDATES if kind == "tracker" else SCM_BINDING_CANDIDATES
     )
     resolved, missing = resolve_bindings(tools, candidates, preferred_bindings)
+    if kind == "tracker":
+        optional = {
+            "update_work_item": ("update_work_item", "save_issue"),
+            "find_create_request": ("find_create_request",),
+            "checkpoint_scope": ("checkpoint_scope",),
+        }
+        found, _ = resolve_bindings(tools, optional, preferred_bindings)
+        resolved = {**resolved, **found}
     mappings = (
         mapping_presets(adapter) if kind == "tracker" else {"kinds": {}, "states": {}}
     )

@@ -151,6 +151,215 @@ class TestInstallFromSource(unittest.TestCase):
         _initialize_local_tracker(ignored, payload["tracker"])
         self.assertIn(".local-tracker/", (ignored / ".gitignore").read_text())
 
+    def test_setup_records_selected_ticket_and_pr_title_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = configure_integrations(
+                Path(tmp),
+                tracker="local_tracker",
+                scm="github",
+                branch_template="{key}-{slug}",
+                ticket_flow_enabled=True,
+                pr_title_template="[{key}] {title}",
+                scope_mode="warn",
+                discover=False,
+            )
+            settings = json.loads(path.read_text())
+            self.assertEqual(settings["branchTemplate"], "{key}-{slug}")
+            self.assertEqual(
+                settings["tracker"]["ticketFlow"],
+                {
+                    "enabled": True,
+                    "prTitleTemplate": "[{key}] {title}",
+                    "scopeMode": "warn",
+                },
+            )
+            self.assertIn(
+                '"scopeMode": "warn"',
+                path.with_name("selected-safeguards.generated.md").read_text(),
+            )
+
+    def test_reconfiguration_preserves_selected_conventions_and_other_safeguards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            original = configure_integrations(
+                root,
+                tracker="local_tracker",
+                scm="github",
+                branch_template="{key}-{slug}",
+                ticket_flow_enabled=True,
+                pr_title_template="[{key}] {title}",
+                discover=False,
+            )
+            payload = json.loads(original.read_text())
+            payload["tracker"]["ticketFlow"]["baseBranch"] = "develop"
+            payload["tracker"]["storagePolicy"] = "ignored"
+            payload["tracker"]["scope"] = "chosen-scope"
+            from scripts.integrations.config import write_config
+
+            write_config(root, payload)
+            path = configure_integrations(
+                root,
+                tracker="local_tracker",
+                scm="github",
+                branch_template=None,
+                discover=False,
+            )
+            settings = json.loads(path.read_text())
+            self.assertEqual(settings["branchTemplate"], "{key}-{slug}")
+            self.assertEqual(
+                settings["tracker"]["ticketFlow"],
+                {
+                    "enabled": True,
+                    "prTitleTemplate": "[{key}] {title}",
+                    "baseBranch": "develop",
+                },
+            )
+            self.assertEqual(settings["tracker"]["storagePolicy"], "ignored")
+            self.assertEqual(settings["tracker"]["scope"], "chosen-scope")
+            path = configure_integrations(
+                root,
+                tracker="local_tracker",
+                scm="github",
+                branch_template=None,
+                pr_title_template="",
+                discover=False,
+            )
+            self.assertNotIn(
+                "prTitleTemplate", json.loads(path.read_text())["tracker"]["ticketFlow"]
+            )
+
+    def test_upgrade_can_remove_and_keep_naming_conventions_independently(self):
+        from scripts.integrations.config import load_config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            common = {
+                "tracker": "local_tracker",
+                "scm": "github",
+                "discover": False,
+            }
+            configure_integrations(
+                root,
+                **common,
+                branch_template="{key}-{slug}",
+                pr_title_template="[{key}] {title}",
+                scope_mode="block",
+                one_ticket_mode="warn",
+                ticket_flow_enabled=True,
+            )
+            path = configure_integrations(
+                root,
+                **common,
+                branch_template="",
+                branch_mode="warn",
+            )
+            config = load_config(root)
+            self.assertEqual(config.branch_template, "")
+            self.assertEqual(config.tracker["branchPattern"], "")
+            self.assertEqual(
+                config.tracker["ticketFlow"]["prTitleTemplate"], "[{key}] {title}"
+            )
+            configure_integrations(
+                root,
+                **common,
+                branch_template=None,
+                no_pr_title_convention=True,
+                pr_title_mode="block",
+            )
+            configure_integrations(root, **common, branch_template=None)
+            config = load_config(root)
+            self.assertEqual(config.branch_template, "")
+            self.assertEqual(
+                config.tracker["ticketFlow"],
+                {
+                    "branchMode": "warn",
+                    "enabled": True,
+                    "oneTicketMode": "warn",
+                    "prTitleMode": "block",
+                    "prTitleTemplate": "",
+                    "scopeMode": "block",
+                },
+            )
+            policy_doc = path.with_name("selected-safeguards.generated.md").read_text()
+            self.assertIn('"branchTemplate": "disabled"', policy_doc)
+            self.assertIn('"prTitleTemplate": "disabled"', policy_doc)
+
+    def test_interactive_removal_and_modes_reach_bootstrap(self):
+        from io import StringIO
+        from unittest.mock import patch
+
+        from scripts.installer.interactive import (
+            WizardIO,
+            collect_answers,
+            run_bootstrap,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            screen = StringIO()
+
+            def ask(prompt, default=None):
+                current = screen.getvalue().splitlines()[-1]
+                selected = {
+                    "disabled — Use branches": "disabled",
+                    "disabled — Use titles": "disabled",
+                }
+                if prompt == "Choose a number or id":
+                    return next(
+                        (
+                            value
+                            for option, value in selected.items()
+                            if option in current
+                        ),
+                        default,
+                    )
+                return default
+
+            answers = collect_answers(
+                WizardIO(stdin=StringIO(), stdout=screen, ask=ask), cwd=root
+            )
+            self.assertEqual(answers.branch_template, "")
+            self.assertTrue(answers.no_pr_title_convention)
+
+            def capture():
+                self.assertIn("--no-branch-convention", sys.argv)
+                self.assertIn("--no-pr-title-convention", sys.argv)
+                self.assertIn("--branch-mode", sys.argv)
+                self.assertIn("--pr-title-mode", sys.argv)
+                return 0
+
+            with patch("scripts.installer.bootstrap.main", side_effect=capture):
+                self.assertEqual(run_bootstrap(answers, zip_path=None), 0)
+
+    def test_interactive_upgrade_defaults_to_existing_conventions(self):
+        from io import StringIO
+
+        from scripts.installer.interactive import WizardIO, collect_answers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            configure_integrations(
+                root,
+                tracker="local_tracker",
+                scm="github",
+                branch_template="{key}-{slug}",
+                ticket_flow_enabled=True,
+                pr_title_template="[{key}] {title}",
+                discover=False,
+            )
+            io = WizardIO(
+                stdin=StringIO(),
+                stdout=StringIO(),
+                ask=lambda _prompt, default=None: default,
+            )
+            answers = collect_answers(io, cwd=root)
+            self.assertEqual(answers.branch_template, "{key}-{slug}")
+            self.assertTrue(answers.ticket_flow_enabled)
+            self.assertIsNone(answers.pr_title_template)
+            self.assertIn("[{key}] {title}", io.stdout.getvalue())
+
 
 class TestSyncHostDiscoveryAssets(unittest.TestCase):
     def test_syncs_claude_and_agents_skills_and_commands(self):
@@ -627,6 +836,30 @@ class TestMarkdownSetup(unittest.TestCase):
                     "/bin/true",
                     {**DEFAULT_MARKDOWN_LANES, "done": "../other"},
                 )
+
+    def test_upgrade_preserves_custom_branch_and_ticket_safeguards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / ".codex-workflows"
+            dest.mkdir()
+            config = {
+                "schemaVersion": 1,
+                "branchTemplate": "{user}/{category}/{key}-{slug}",
+                "tracker": {
+                    "adapter": "local_tracker",
+                    "ticketFlow": {
+                        "enabled": True,
+                        "baseBranch": "develop",
+                        "planPaths": ["plans"],
+                        "shareAssociations": True,
+                        "associationRepository": "example/project",
+                    },
+                },
+                "scm": {"adapter": "github"},
+            }
+            original = json.dumps(config, indent=2) + "\n"
+            (dest / "integrations.json").write_text(original)
+            install_from_source(PLUGIN_ROOT, dest)
+            self.assertEqual((dest / "integrations.json").read_text(), original)
 
     def test_json_upgrade_preserves_existing_integration_config(self):
         with tempfile.TemporaryDirectory() as tmp:

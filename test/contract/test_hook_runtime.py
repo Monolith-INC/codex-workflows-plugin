@@ -33,6 +33,54 @@ from scripts.policy import CanonicalToolEvent
 
 
 class TestHookRuntime(unittest.TestCase):
+    def test_scope_warning_survives_other_allowed_policies_and_reaches_codex(self):
+        event = CanonicalToolEvent(
+            client="codex",
+            tool_name="Write",
+            workspace_root="/tmp",
+            branch="feature/WORK-1-test",
+        )
+        warning = hook_runtime.PolicyDecision(True, "Scope review is available.")
+        with (
+            mock.patch.object(
+                hook_runtime, "_evaluate_ticket_flow", return_value=warning
+            ),
+            mock.patch.object(
+                hook_runtime,
+                "_evaluate_other_policies",
+                return_value=hook_runtime.PolicyDecision.allow(),
+            ),
+        ):
+            result = hook_runtime.evaluate_event(event)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            hook_runtime.emit_decision("codex", result)
+        self.assertEqual(
+            json.loads(stdout.getvalue())["hookSpecificOutput"]["additionalContext"],
+            warning.reason,
+        )
+
+    def test_other_denial_takes_precedence_over_scope_warning(self):
+        event = CanonicalToolEvent(
+            client="codex",
+            tool_name="Write",
+            workspace_root="/tmp",
+            branch="feature/WORK-1-test",
+        )
+        with (
+            mock.patch.object(
+                hook_runtime,
+                "_evaluate_ticket_flow",
+                return_value=hook_runtime.PolicyDecision(True, "warning"),
+            ),
+            mock.patch.object(
+                hook_runtime,
+                "_evaluate_other_policies",
+                return_value=hook_runtime.PolicyDecision.deny("blocked"),
+            ),
+        ):
+            self.assertEqual(hook_runtime.evaluate_event(event).reason, "blocked")
+
     def test_allowed_decision_emits_no_output(self):
         stdout = StringIO()
 
