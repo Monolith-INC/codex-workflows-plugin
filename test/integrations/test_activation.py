@@ -142,7 +142,7 @@ class ActivationGatewayTests(unittest.TestCase):
             )
             self.assertEqual(preview["status"], "preview")
             self.assertEqual(states(store, ids), ("backlog",) * 5)
-            store.transition_work_item(ids[2], "ready")
+            store.transition_work_item(ids[2], "in_progress")
             with self.assertRaises(IntegrationError) as raised:
                 handle_call(
                     "tracker_activate_work_item",
@@ -152,7 +152,7 @@ class ActivationGatewayTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, "activation_plan_changed")
             self.assertEqual(
                 states(store, ids),
-                ("backlog", "backlog", "ready", "backlog", "backlog"),
+                ("backlog", "backlog", "in_progress", "backlog", "backlog"),
             )
 
     def test_approved_reconciliation_writes_only_missing_ancestors(self):

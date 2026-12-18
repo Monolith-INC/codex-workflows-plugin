@@ -1054,6 +1054,15 @@ class LocalTrackerStore:
                 "invalid_state", f"Unsupported logical state: {state}"
             ) from exc
         path, record = self._find_record(ref)
+        if (
+            self.storage_format == "json"
+            and record["kind"] == WorkItemKind.USER_STORY.value
+            and target_state == LogicalState.READY
+        ):
+            raise IntegrationError(
+                "guarded_checkpoint_required",
+                "Use the approved Story Ready checkpoint.",
+            )
         previous = {
             key: value for key, value in record.items() if key != "completion_pending"
         }
@@ -1123,6 +1132,31 @@ class LocalTrackerStore:
         revision: str,
     ) -> ArtifactRef:
         _path, record = self._find_record(ref)
+        if self.storage_format == "json":
+            from scripts.policy.story_readiness import DEFAULT_CHECKPOINT_KINDS
+
+            from .config import config_path, load_config
+            from .story_ready import checkpoint_kinds
+
+            configured = (
+                checkpoint_kinds(load_config(self.project_root))
+                if (
+                    config_path(self.project_root).is_file()
+                    or os.environ.get("CODEX_WORKFLOWS_CONFIG")
+                )
+                else DEFAULT_CHECKPOINT_KINDS
+            )
+            reserved = {
+                configured["ready"],
+                configured["start"],
+                DEFAULT_CHECKPOINT_KINDS["ready"],
+                DEFAULT_CHECKPOINT_KINDS["start"],
+            }
+            if kind in reserved:
+                raise IntegrationError(
+                    "guarded_checkpoint_required",
+                    "Ready and Start receipts require a guarded checkpoint.",
+                )
         identities = self._legacy_artifact_identities()
         existing = next(
             (

@@ -170,6 +170,20 @@ def validate(
             check=False,
         )
         _check(branch.returncode == 0 and branch.stdout.strip() == plan["branch"])
+        from types import SimpleNamespace
+
+        from .config import load_config
+        from .story_ready import _branch
+
+        config = load_config(store.project_root)
+        adapter = SimpleNamespace(
+            config={**config.tracker, "adapter": "local_tracker"},
+            get_work_item=lambda ref: store._work_item(store._find_record(ref)[1]),
+        )
+        _check(
+            _branch(config, plan["key"], story.id, adapter, recover=False)
+            == plan["branch"]
+        )
         kinds = proposal["checkpointKinds"]
         ready = tuple(a for a in artifacts if a.kind == kinds["ready"])
         _check(

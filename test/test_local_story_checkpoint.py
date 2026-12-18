@@ -235,6 +235,54 @@ class LocalStoryCheckpointTest(unittest.TestCase):
             1,
         )
 
+    def test_ordinary_provider_writes_cannot_forge_story_checkpoints(self):
+        for kind in ("workflow-ready-checkpoint", "workflow-start-checkpoint"):
+            with self.subTest(kind=kind), self.assertRaises(IntegrationError):
+                self.store.publish_artifact(
+                    self.story.id, kind, "forged", "{}", "revision"
+                )
+        with self.assertRaises(IntegrationError):
+            self.store.transition_work_item(self.story.id, "ready")
+        self.assertEqual(self.store.get_work_item(self.story.id).state.value, "backlog")
+
+    def test_mismatched_bundled_transport_is_rejected_before_preview(self):
+        config = self.root / ".codex-workflows" / "integrations.json"
+        value = json.loads(config.read_text())
+        value["tracker"]["root"] = ".different-board"
+        config.write_text(json.dumps(value))
+        with self.assertRaises(IntegrationError):
+            self.ready_preview()
+        self.assertEqual(self.store.get_work_item(self.story.id).state.value, "backlog")
+
+    def test_locked_start_rechecks_selection(self):
+        from scripts.integrations.story_ready import start_request
+
+        preview = self.ready_preview()
+        self.commit_ready(preview)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        branch = f"user-story/{self.story.key}-story"
+        subprocess.run(
+            ["git", "-C", str(self.root), "checkout", "-qb", branch], check=True
+        )
+        start = self.call(
+            "tracker_preview_story_start",
+            {"ref": self.story.id, "readyRevision": preview["approvalDigest"]},
+        )
+        request = start_request(start["plan"], start["approvalDigest"])
+        other = self.store.create_work_item("user_story", "Other", "Criteria")
+        with (
+            patch(
+                "scripts.integrations.story_ready.scoped_branch_item",
+                return_value=other,
+            ),
+            self.assertRaises(IntegrationError),
+        ):
+            self.store.commit_story_checkpoint(request)
+        self.assertEqual(self.store.get_work_item(self.story.id).state.value, "ready")
+        self.assertEqual(
+            self.store.list_artifacts(self.story.id, "workflow-start-checkpoint"), []
+        )
+
     def test_changed_scope_is_rejected(self):
         preview = self.ready_preview()
         config = self.root / ".codex-workflows" / "integrations.json"

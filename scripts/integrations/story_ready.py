@@ -207,6 +207,7 @@ def preview_story_ready(
             result.reason or "Ready prerequisites were not verified.",
         )
     scope = _scope(adapter)
+    _validate_owned_scope(config, scope)
     snapshot = {
         "id": story.id,
         "key": story.key,
@@ -360,7 +361,35 @@ def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
     )
 
 
+def _validate_owned_scope(config: Any, scope: dict[str, Any]) -> None:
+    """Bind the bundled transport to the configured project and board layout."""
+    connection = config.tracker.get("connection")
+    args = connection.get("args") if isinstance(connection, dict) else None
+    if not (
+        isinstance(args, list)
+        and args
+        and isinstance(args[0], str)
+        and Path(args[0]).resolve()
+        == Path(__file__).with_name("run_local_tracker.py").resolve()
+    ):
+        return
+    from .local_tracker import LocalTrackerStore
+
+    expected = LocalTrackerStore(
+        {**config.tracker, "projectRoot": str(config.project_root), "readOnly": True}
+    ).checkpoint_scope()
+    if (
+        scope.get("destination") != expected["destination"]
+        or scope.get("scope") != expected["scope"]
+    ):
+        raise IntegrationError(
+            "invalid_config",
+            "The bundled tracker transport does not match the configured project and board layout.",
+        )
+
+
 def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
+    _validate_owned_scope(config, scope)
     connection = config.tracker.get("checkpointConnection")
     story_grant = False
     if (
@@ -467,7 +496,9 @@ def commit_story_ready(
     }
 
 
-def _branch(config: Any, key: str, item_id: str, adapter: Any) -> str:
+def _branch(
+    config: Any, key: str, item_id: str, adapter: Any, *, recover: bool = True
+) -> str:
     result = subprocess.run(
         ("git", "symbolic-ref", "--short", "HEAD"),
         cwd=config.project_root,
@@ -482,7 +513,7 @@ def _branch(config: Any, key: str, item_id: str, adapter: Any) -> str:
         )
     try:
         selected = scoped_branch_item(
-            config.project_root, config.tracker, branch, adapter
+            config.project_root, config.tracker, branch, adapter, recover=recover
         )
     except (OSError, ValueError) as error:
         raise IntegrationError("branch_not_verified", str(error)) from error
