@@ -22,7 +22,14 @@ from .adapters import (
     _parse_artifact_envelope,
     _work_item,
 )
-from .board_files import FileEdit, board_lock, commit_edits, read_text, recover
+from .board_files import (
+    FileEdit,
+    board_lock,
+    commit_edits,
+    confined,
+    read_text,
+    recover,
+)
 from .board_links import repair_links
 from .contracts import (
     WORK_ITEM_ROLES,
@@ -432,9 +439,64 @@ class LocalTrackerStore:
         return {
             "adapter": "local",
             "destination": self.root.as_uri(),
-            "scope": digest,
+            "scope": self._continuity_scope(identity, digest),
             "receipt": {"kind": "local", "label": "Delivery"},
         }
+
+    def _continuity_scope(self, identity: dict[str, Any], current: str) -> str:
+        marker = self.root / ".layout-continuity.json"
+        capitalized = {
+            "backlog": "Backlog",
+            "ready": "Ready",
+            "in_progress": "Active",
+            "done": "Done",
+            "canceled": "Canceled",
+        }
+        if self.lanes != capitalized or self.artifacts_root != self.root / "Artifacts":
+            return current
+        if marker.is_symlink():
+            raise IntegrationError(
+                "invalid_layout_continuity", "The binding must be a regular file."
+            )
+        if not marker.exists():
+            return current
+        legacy = {
+            **identity,
+            "lanes": {state.value: state.value for state in LogicalState},
+            "artifacts": str(self.root / "artifacts"),
+        }
+        expected = hashlib.sha256(
+            json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        try:
+            binding = json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise IntegrationError(
+                "invalid_layout_continuity",
+                "Restore the validated layout continuity binding.",
+            ) from exc
+        index = self.root / ".layout-artifact-identities.json"
+        try:
+            if index.is_symlink():
+                raise ValueError("index must be a regular file")
+            index_hash = hashlib.sha256(index.read_bytes()).hexdigest()
+        except (OSError, ValueError) as exc:
+            raise IntegrationError(
+                "invalid_layout_continuity",
+                "Restore the bound artifact identity index.",
+            ) from exc
+        if binding != {
+            "version": 1,
+            "project": str(self.project_root),
+            "root": str(self.root),
+            "legacyScope": expected,
+            "artifactIndexSha256": index_hash,
+        }:
+            raise IntegrationError(
+                "invalid_layout_continuity",
+                "The layout continuity binding does not match this tracker.",
+            )
+        return expected
 
     @_locked_mutation
     def commit_delivery(self, request):
@@ -981,10 +1043,13 @@ class LocalTrackerStore:
         revision: str,
     ) -> ArtifactRef:
         _path, record = self._find_record(ref)
+        identities = self._legacy_artifact_identities()
         existing = next(
             (
                 artifact
-                for artifact in self._list_artifacts(str(record["id"]), kind)
+                for artifact in self._list_artifacts(
+                    str(record["id"]), kind, identities
+                )
                 if artifact.title == title and artifact.revision == revision
             ),
             None,
@@ -1002,13 +1067,19 @@ class LocalTrackerStore:
             )
         filename = _artifact_filename(kind, title, revision)
         path = self.artifacts_root / str(record["key"]) / filename
+        confined(self.root, path.relative_to(self.root).as_posix())
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            _encode_artifact_envelope(
-                kind=kind, title=title, revision=revision, content=content
-            ),
-            encoding="utf-8",
-        )
+        try:
+            with path.open("x", encoding="utf-8") as destination:
+                destination.write(
+                    _encode_artifact_envelope(
+                        kind=kind, title=title, revision=revision, content=content
+                    )
+                )
+        except FileExistsError as exc:
+            raise IntegrationError(
+                "board_write_conflict", "Artifact destination already exists."
+            ) from exc
         return self._artifact(
             path,
             kind=kind,
@@ -1016,14 +1087,23 @@ class LocalTrackerStore:
             revision=revision,
             outcome="created",
             attempts=1,
+            identities=identities,
         )
 
     @_locked_read
     def list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
         return self._list_artifacts(ref, kind)
 
-    def _list_artifacts(self, ref: str, kind: str | None = None) -> list[ArtifactRef]:
+    def _list_artifacts(
+        self,
+        ref: str,
+        kind: str | None = None,
+        identities: dict[str, str] | None = None,
+    ) -> list[ArtifactRef]:
         _path, record = self._find_record(ref)
+        identities = (
+            self._legacy_artifact_identities() if identities is None else identities
+        )
         directory = self.artifacts_root / str(record["key"])
         if not directory.is_dir():
             return []
@@ -1032,7 +1112,7 @@ class LocalTrackerStore:
             parsed = _parse_artifact_envelope(path.read_text(encoding="utf-8"))
             if parsed is None or (kind is not None and parsed["kind"] != kind):
                 continue
-            artifacts.append(self._artifact(path, **parsed))
+            artifacts.append(self._artifact(path, identities=identities, **parsed))
         return artifacts
 
     @_locked_mutation
@@ -1457,6 +1537,77 @@ class LocalTrackerStore:
             dict(record),
         )
 
+    def _legacy_artifact_identities(self) -> dict[str, str]:
+        canonical = {
+            "backlog": "Backlog",
+            "ready": "Ready",
+            "in_progress": "Active",
+            "done": "Done",
+            "canceled": "Canceled",
+        }
+        if (
+            self.storage_format != "json"
+            or self.lanes != canonical
+            or self.artifacts_root != self.root / "Artifacts"
+        ):
+            return {}
+        index = self.root / ".layout-artifact-identities.json"
+        if not index.exists() and not index.is_symlink():
+            if (self.root / ".layout-continuity.json").exists():
+                self.checkpoint_scope()
+            return {}
+        if index.is_symlink() or self.artifacts_root != self.root / "Artifacts":
+            raise IntegrationError(
+                "invalid_layout_continuity", "Invalid artifact identity index."
+            )
+        # The index is meaningful only alongside the exact validated scope binding.
+        if (
+            self._continuity_scope(
+                {
+                    "project": str(self.project_root),
+                    "root": str(self.root),
+                    "lanes": self.lanes,
+                    "artifacts": str(self.artifacts_root),
+                    "format": self.storage_format,
+                },
+                "unbound",
+            )
+            == "unbound"
+        ):
+            raise IntegrationError(
+                "invalid_layout_continuity",
+                "Artifact identities require a layout binding.",
+            )
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+            identities = data["artifacts"]
+            if (
+                set(data) != {"version", "artifacts"}
+                or data["version"] != 1
+                or not isinstance(identities, dict)
+            ):
+                raise ValueError("invalid index")
+            for name, digest in identities.items():
+                parts = PurePosixPath(name).parts
+                if (
+                    len(parts) != 3
+                    or parts[0] != "artifacts"
+                    or parts[1] in (".", "..")
+                    or not parts[2].endswith(".md")
+                    or not isinstance(digest, str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                ):
+                    raise ValueError("invalid artifact identity")
+                target = confined(self.root, f"Artifacts/{parts[1]}/{parts[2]}")
+                if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+                    raise ValueError("artifact content changed")
+            return identities
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise IntegrationError(
+                "invalid_layout_continuity",
+                "Restore the validated artifact identity index and files.",
+            ) from exc
+
     def _artifact(
         self,
         path: Path,
@@ -1467,10 +1618,14 @@ class LocalTrackerStore:
         content: str | None = None,
         outcome: str | None = None,
         attempts: int | None = None,
+        identities: dict[str, str] | None = None,
     ) -> ArtifactRef:
         relative = path.relative_to(self.root).as_posix()
+        legacy = "artifacts/" + path.relative_to(self.artifacts_root).as_posix()
+        known = self._legacy_artifact_identities() if identities is None else identities
+        identity = legacy if legacy in known else relative
         return ArtifactRef(
-            relative,
+            identity,
             kind,
             title,
             revision,

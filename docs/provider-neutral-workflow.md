@@ -288,3 +288,26 @@ performs provider calls through configured tracker and SCM adapters. Remote
 tracker adapters call remote MCP servers; the local tracker adapter calls the
 project-local MCP server, which owns `.local-tracker/` storage. Core skills only
 use the abstract contract.
+
+### Preserving local JSON layout identities
+
+A verified migration from the default lowercase JSON layout to `Backlog`,
+`Ready`, `Active`, `Done`, `Canceled`, and `Artifacts` may retain its prior
+checkpoint scope using `.layout-continuity.json` in the tracker root. It holds
+`version: 1`, resolved absolute `project` and `root` paths, `legacyScope` (the
+original default-layout scope digest), and `artifactIndexSha256` (the SHA-256
+of the exact artifact index bytes). Only that exact project, root, and layout
+accept the binding. Invalid bindings fail closed. With no binding the current
+layout has its own scope.
+
+The required `.layout-artifact-identities.json` contains `version: 1` and an
+`artifacts` object mapping each original `artifacts/<item>/<filename>.md` ID
+to the SHA-256 of its complete original file bytes. Include an empty object if
+there are no historical artifacts. Indexed files under `Artifacts` are checked
+before historical IDs are returned. URLs point to current files, and new
+unindexed artifacts use current IDs. Changing the bound index requires an
+intentional migration procedure, not a routine edit.
+
+These files do not perform or validate migration: back up and inventory the
+board, compare data and verify restoration before removing old data. Literal
+historical filesystem paths require a separate resolver.
