@@ -563,6 +563,86 @@ class LocalTrackerStore:
         )
         return {"id": story.id, "receiptRevision": revision}
 
+    @_locked_mutation
+    def commit_story_checkpoint(self, request):
+        from .local_story_checkpoint import validate
+
+        if self.storage_format != "json":
+            raise IntegrationError(
+                "unsupported_capability", "Story checkpoints require JSON storage."
+            )
+        scope = self.checkpoint_scope()
+        path, record = self._find_record(request["ref"])
+        story = self._work_item(record)
+        children = tuple(
+            self._work_item(child)
+            for _, child in self._records()
+            if str(child.get("parentId") or "") == story.id
+        )
+        artifacts = tuple(self._list_artifacts(story.id))
+        checkpoint, state = validate(self, request, scope, story, children, artifacts)
+        key, revision = str(record["key"]), checkpoint["revision"]
+        if (
+            not re.fullmatch(r"[A-Za-z0-9_-]+", key)
+            or not isinstance(revision, str)
+            or not re.fullmatch(r"[A-Za-z0-9._:-]+", revision)
+            or revision in (".", "..")
+        ):
+            raise IntegrationError(
+                "unsafe_path", "Invalid checkpoint receipt identity."
+            )
+        target = self.root / self.lanes[state] / path.name
+        receipt = (
+            self.artifacts_root
+            / key
+            / _artifact_filename(checkpoint["kind"], checkpoint["title"], revision)
+        )
+        confined(self.root, target.relative_to(self.root).as_posix())
+        confined(self.root, receipt.relative_to(self.root).as_posix())
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        before = path.read_text(encoding="utf-8")
+        content = (
+            json.dumps(
+                {
+                    **record,
+                    "state": state,
+                    "checkpointArtifactOrder": [
+                        *(path.name for path in self._ordered_artifact_paths(record)),
+                        receipt.name,
+                    ],
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        if receipt.exists() or (target != path and target.exists()):
+            raise IntegrationError(
+                "board_write_conflict", "Checkpoint destination already exists."
+            )
+        move = (
+            (
+                FileEdit(target.relative_to(self.root).as_posix(), None, content),
+                FileEdit(path.relative_to(self.root).as_posix(), before, None),
+            )
+            if target != path
+            else (FileEdit(path.relative_to(self.root).as_posix(), before, content),)
+        )
+        commit_edits(
+            self.root,
+            self.journal,
+            (
+                FileEdit(
+                    receipt.relative_to(self.root).as_posix(),
+                    None,
+                    _encode_artifact_envelope(**checkpoint),
+                ),
+                *move,
+            ),
+        )
+        return {"id": story.id, "receiptRevision": revision}
+
     def _done_receipt_path(self, original_id, operation_id):
         from .board_files import confined
 
@@ -1104,16 +1184,31 @@ class LocalTrackerStore:
         identities = (
             self._legacy_artifact_identities() if identities is None else identities
         )
-        directory = self.artifacts_root / str(record["key"])
-        if not directory.is_dir():
-            return []
         artifacts: list[ArtifactRef] = []
-        for path in sorted(directory.glob("*.md")):
+        for path in self._ordered_artifact_paths(record):
             parsed = _parse_artifact_envelope(path.read_text(encoding="utf-8"))
             if parsed is None or (kind is not None and parsed["kind"] != kind):
                 continue
             artifacts.append(self._artifact(path, identities=identities, **parsed))
         return artifacts
+
+    def _ordered_artifact_paths(self, record: dict[str, Any]) -> tuple[Path, ...]:
+        directory = self.artifacts_root / str(record["key"])
+        paths = tuple(sorted(directory.glob("*.md"))) if directory.is_dir() else ()
+        by_name = {path.name: path for path in paths}
+        order = record.get("checkpointArtifactOrder", [])
+        if (
+            not isinstance(order, list)
+            or not all(isinstance(name, str) and name in by_name for name in order)
+            or len(order) != len(set(order))
+        ):
+            raise IntegrationError(
+                "invalid_checkpoint_order", "The persisted artifact order is invalid."
+            )
+        known = set(order)
+        return tuple(by_name[name] for name in order) + tuple(
+            path for path in paths if path.name not in known
+        )
 
     @_locked_mutation
     def link_development_artifact(

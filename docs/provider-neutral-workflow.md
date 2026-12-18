@@ -199,6 +199,40 @@ running in untracked mode.
 5. Create/link a pull request through the SCM adapter.
 6. Publish resolution and verification artifacts, then request logical `done`.
 
+### Protected Ready and Start on local JSON
+
+For a protected Story lifecycle, Ready and Start are separate approvals. Ready
+uses `tracker_preview_story_ready` with the selected Story, exact specification
+artifact revisions, file inventory, and requirement coverage. The approval is
+for the returned snapshot and digest. Start then uses
+`tracker_preview_story_start` with that Story and exact Ready receipt; its
+separate approval is bound to the verified current branch. Commit each unchanged
+preview with its own approval digest. Continue only after the returned receipt
+is read back and confirmed. A failed or uncertain result stays pending for
+reconciliation; retry only the same approved input so the gateway can read back
+an existing receipt.
+
+The automatic guarded route applies only when the configured tracker is
+`local_tracker`, storage is JSON, and its Python connection points to the
+bundled `scripts/integrations/run_local_tracker.py`. The gateway reads the
+provider's checkpoint scope and binds the write to its exact destination and
+scope. Ready carries the selected Story, expected state and hierarchy, current
+children, evidence revisions, inventory, coverage, and Ready receipt. Start
+carries the same Story, exact Ready receipt, branch, expected state, and guarded
+activation/Ready artifact history. The local provider validates these together
+and commits the record transition and receipt under its file lock.
+
+The local write requires a one-call grant containing the exact request digest
+and destination. The tracker process exposes its guarded Story checkpoint tool
+only while that grant is present, and rejects a request whose digest or
+destination differs. Ready approval does not authorize Start, and neither
+approval authorizes implementation by itself. If the configured connection,
+storage format, scope, branch, preview, or receipt does not match, stop and
+repair or reconcile the same Story; do not fall back to separate generic
+transition or artifact writes, change tracker destinations, or create a
+replacement item to bypass the guard. Other providers need their own verified
+guarded capability; this local route does not imply support for them.
+
 ### Activation and reconciliation
 
 An Epic, Feature, Story, Bug, or Task can be activated directly. Activation

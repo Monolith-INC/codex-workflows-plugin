@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Documented the guarded local JSON Ready and Start route, with separate approvals, exact destination and request checks, receipt verification, and reconciliation on uncertain outcomes.
+
 ## 0.5.32
 
 ### Local tracker layout continuity
