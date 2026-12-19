@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.5.33
 
-- Documented the guarded local JSON Ready and Start route, with separate approvals, exact destination and request checks, receipt verification, and reconciliation on uncertain outcomes.
+- Protect local JSON Ready and Start writes with separate approvals, exact destination and request checks, receipt verification, and reconciliation on uncertain outcomes.
 
 ## 0.5.32
 
