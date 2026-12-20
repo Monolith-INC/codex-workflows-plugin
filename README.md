@@ -61,7 +61,8 @@ python3 -m scripts.installer.mcp install --dest /absolute/path/to/your-app \
 ```
 
 Choose one host and repeat `--server` if you need both servers. The command
-requires an existing project directory and a POSIX filesystem with file locking.
+requires an existing project directory and a POSIX filesystem with file locking
+and hard links.
 Codex configuration editing uses Python 3.11+ or the `tomli` package on Python
 3.10.
 
@@ -80,6 +81,14 @@ names, and config path on success. A conflict or validation error exits nonzero
 and describes the problem on stderr. If install writes the configuration but
 cannot record ownership, rerun with `adopt` and the same host, servers, and
 runtime path to claim the exact entries.
+
+Wait for the command to finish before saving the selected host configuration
+from another process. Installer commands use a project lock. An external save
+to an existing file after the final check can still be overwritten by the
+replacement. When the config file is missing, the installer preserves any
+file another process creates first. If the config changes during publication
+of new ownership, the command restores the previous ownership records and
+reports the conflict.
 
 - `adopt` records ownership of existing entries that exactly match the server
   definitions for the supplied runtime. To migrate a legacy installation,

@@ -294,7 +294,16 @@ def _store(
             _check_snapshot(project, snapshot)
             if requires is not None:
                 _check_snapshot(project, requires)
-            staged.replace(snapshot.path)
+            match snapshot.content:
+                case None:
+                    try:
+                        os.link(staged, snapshot.path)
+                    except FileExistsError as exc:
+                        raise ValueError(
+                            f"MCP configuration changed while editing: {snapshot.path}."
+                        ) from exc
+                case _:
+                    staged.replace(snapshot.path)
         finally:
             staged.unlink(missing_ok=True)
     return Snapshot(snapshot.path, encoded)
@@ -394,7 +403,19 @@ def _manage(args: argparse.Namespace, project: Path, runtime: Path) -> None:
     # Publish the host configuration first. If a new receipt write fails, the
     # installed entries stay unmanaged until the user explicitly adopts them.
     stored_config = _store(project, config, rendered)
-    _store(project, receipt_file, ownership, requires=stored_config)
+    stored_receipt = _store(project, receipt_file, ownership, requires=stored_config)
+    if revised_receipt.keys() - receipt.keys():
+        try:
+            _check_snapshot(project, stored_config)
+        except (OSError, ValueError):
+            # Preserve earlier ownership. An empty receipt grants no ownership.
+            previous = (
+                _json_text({"version": 1, "servers": receipt})
+                if receipt_file.content is None
+                else receipt_file.text
+            )
+            _store(project, stored_receipt, previous)
+            raise
     print(f"{args.operation}: {host}: {', '.join(names)} ({config.path})")
 
 

@@ -271,6 +271,106 @@ class HostMcpTest(unittest.TestCase):
             self._cli(project, "cursor", "uninstall", GATEWAY, success=False)
             self.assertEqual(_tree(project), expected)
 
+    def test_editor_creation_at_config_publication_is_preserved(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            config = mcp.CONFIG_PATHS["cursor"]
+            editor_content = json.dumps(
+                {"mcpServers": {GATEWAY: {"command": "python3"}}}
+            )
+
+            def publish_with_editor(publish):
+                def publish_file(staged, target):
+                    if target == project / config:
+                        _put(project, config, editor_content)
+                    return publish(staged, target)
+
+                return publish_file
+
+            with (
+                patch("os.link", side_effect=publish_with_editor(os.link)),
+                patch.object(
+                    Path,
+                    "replace",
+                    autospec=True,
+                    side_effect=publish_with_editor(Path.replace),
+                ),
+            ):
+                self.assertEqual(self._run_cursor_gateway(project, "install"), 1)
+
+            expected = {config: editor_content.encode()}
+            self.assertEqual(_tree(project), expected)
+            self._cli(project, "cursor", "uninstall", GATEWAY, success=False)
+            self.assertEqual(_tree(project), expected)
+
+    def test_edit_at_receipt_publication_revokes_only_new_ownership(self):
+        config = mcp.CONFIG_PATHS["cursor"]
+        receipt = Path(".codex-workflows/mcp-cursor.json")
+        for operation, prior_ownership in (
+            ("install", False),
+            ("install", True),
+            ("adopt", False),
+            ("adopt", True),
+        ):
+            with (
+                self.subTest(operation=operation, prior_ownership=prior_ownership),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                project = Path(directory)
+                if prior_ownership:
+                    self._cli(project, "cursor", "install", ORCHESTRATOR)
+                before = _tree(project)
+                other = _servers(project, "cursor") if prior_ownership else {}
+                if operation == "adopt":
+                    entry = owned_mcp_servers(ROOT, project)[GATEWAY]
+                    _put(
+                        project,
+                        config,
+                        json.dumps({"mcpServers": {**other, GATEWAY: entry}}),
+                    )
+
+                # A subset of the managed entry would be removable if ownership leaked.
+                editor_content = json.dumps(
+                    {"mcpServers": {**other, GATEWAY: {"command": "python3"}}}
+                )
+
+                def publish_with_editor(
+                    publish, project=project, editor_content=editor_content
+                ):
+                    def publish_file(staged, target):
+                        if (
+                            target == project / receipt
+                            and GATEWAY in json.loads(staged.read_text())["servers"]
+                        ):
+                            _put(project, config, editor_content)
+                        return publish(staged, target)
+
+                    return publish_file
+
+                with (
+                    patch("os.link", side_effect=publish_with_editor(os.link)),
+                    patch.object(
+                        Path,
+                        "replace",
+                        autospec=True,
+                        side_effect=publish_with_editor(Path.replace),
+                    ),
+                ):
+                    self.assertEqual(self._run_cursor_gateway(project, operation), 1)
+
+                after = _tree(project)
+                self.assertEqual(after[config], editor_content.encode())
+                if prior_ownership:
+                    self.assertEqual(after[receipt], before[receipt])
+                    self._cli(project, "cursor", "verify", ORCHESTRATOR)
+                else:
+                    self.assertEqual(
+                        json.loads(after[receipt]), {"version": 1, "servers": {}}
+                    )
+                self.assertEqual(set(after), {config, receipt})
+                self._cli(project, "cursor", "uninstall", GATEWAY, success=False)
+                self.assertEqual(_tree(project), after)
+
     def test_config_edit_before_ownership_write_blocks_install_and_adopt(self):
         config = mcp.CONFIG_PATHS["cursor"]
         editor_content = json.dumps({"mcpServers": {GATEWAY: {"command": "python3"}}})
