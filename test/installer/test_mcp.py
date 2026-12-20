@@ -1,0 +1,436 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.installer import mcp
+from scripts.installer.bootstrap import (
+    install_from_source,
+    owned_mcp_servers,
+    wire_orchestrator_mcp,
+)
+from scripts.release_packager import build_release_package
+
+ROOT = Path(__file__).resolve().parents[2]
+ORCHESTRATOR = "agentic-orchestrator"
+GATEWAY = "workflow-integrations"
+HOSTS = ("claude", "codex", "cursor")
+HOOKS = {
+    ".claude/settings.local.json": '{"permissions":{"deny":["Bash"]}}',
+    ".codex/hooks.json": '{"Hooks":{}}',
+    ".cursor/hooks.json": '{"version":1}',
+    ".gitignore": "# preserved\n",
+    ".codex-workflows/integrations.json": '{"tracker":{"adapter":"linear"},"scm":{"adapter":"azure_repos"}}',
+    ".local-tracker/ready/STORY-0001.json": '{"id":"1"}',
+}
+
+
+def _tree(project: Path) -> dict[Path, bytes]:
+    return {
+        path.relative_to(project): path.read_bytes()
+        for path in project.rglob("*")
+        if path.is_file()
+    }
+
+
+def _put(project: Path, relative: Path | str, content: str) -> None:
+    path = project / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def _servers(project: Path, host: str) -> dict:
+    content = (project / mcp.CONFIG_PATHS[host]).read_text(encoding="utf-8")
+    if host == "codex":
+        return mcp._read_toml(content).get("mcp_servers", {})
+    return json.loads(content)["mcpServers"]
+
+
+def _unrelated_config(host: str) -> str:
+    if host == "codex":
+        return '# keep this comment\nmodel = "original"\n\n[mcp_servers.third-party]\ncommand = "other"\n'
+    return '{"external":true,"mcpServers":{"third-party":{"command":"other"}}}\n'
+
+
+class HostMcpTest(unittest.TestCase):
+    def _cli(
+        self, project, host, operation, *servers, from_root=ROOT, extra=(), success=True
+    ):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.installer.mcp",
+                operation,
+                "--dest",
+                str(project),
+                "--host",
+                host,
+                *(part for name in servers for part in ("--server", name)),
+                *extra,
+            ],
+            cwd=from_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if success:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"{operation}: {host}:", result.stdout)
+        else:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+        return result
+
+    def test_each_host_manages_only_selected_servers_and_preserves_other_files(self):
+        for host in HOSTS:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                for target in HOSTS:
+                    _put(project, mcp.CONFIG_PATHS[target], _unrelated_config(target))
+                for path, contents in HOOKS.items():
+                    _put(project, path, contents)
+                before = _tree(project)
+                self._cli(project, host, "install", GATEWAY)
+                self.assertEqual(set(_servers(project, host)), {GATEWAY, "third-party"})
+                self.assertEqual(
+                    _servers(project, host)[GATEWAY],
+                    owned_mcp_servers(ROOT, project)[GATEWAY],
+                )
+                receipt = Path(f".codex-workflows/mcp-{host}.json")
+                changed = {mcp.CONFIG_PATHS[host], receipt}
+                self.assertEqual(
+                    {
+                        key: value
+                        for key, value in _tree(project).items()
+                        if key not in changed
+                    },
+                    {key: value for key, value in before.items() if key not in changed},
+                )
+                installed = _tree(project)
+                config = project / mcp.CONFIG_PATHS[host]
+                stamp = config.stat().st_mtime_ns
+                self._cli(project, host, "install", GATEWAY)
+                self._cli(project, host, "verify", GATEWAY)
+                self.assertEqual(_tree(project), installed)
+                self.assertEqual(config.stat().st_mtime_ns, stamp)
+                self._cli(project, host, "install", ORCHESTRATOR)
+                self._cli(project, host, "uninstall", GATEWAY)
+                self.assertEqual(
+                    set(_servers(project, host)), {ORCHESTRATOR, "third-party"}
+                )
+
+    def test_each_host_adopts_legacy_entries_without_rewriting_config(self):
+        for host in HOSTS:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                runtime = project / ".codex-workflows"
+                install_from_source(ROOT, runtime)
+                self.assertTrue(wire_orchestrator_mcp(runtime, project))
+                before = _tree(project)
+                arguments = ("--runtime-dir", str(runtime))
+                self._cli(
+                    project, host, "install", GATEWAY, extra=arguments, success=False
+                )
+                self.assertEqual(_tree(project), before)
+                self._cli(project, host, "adopt", GATEWAY, extra=arguments)
+                adopted = _tree(project)
+                self.assertEqual({key: adopted[key] for key in before}, before)
+                self.assertEqual(
+                    set(adopted.keys() - before.keys()),
+                    {Path(f".codex-workflows/mcp-{host}.json")},
+                )
+                self._cli(project, host, "adopt", GATEWAY, extra=arguments)
+                self._cli(project, host, "verify", GATEWAY)
+                self.assertEqual(_tree(project), adopted)
+                install_from_source(ROOT, runtime)
+                self._cli(project, host, "verify", GATEWAY)
+                self._cli(project, host, "uninstall", GATEWAY)
+                self.assertIn(ORCHESTRATOR, _servers(project, host))
+                self.assertNotIn(GATEWAY, _servers(project, host))
+
+    def test_each_host_repairs_missing_values_and_preserves_unrelated_edits_on_uninstall(
+        self,
+    ):
+        for host in HOSTS:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                path = mcp.CONFIG_PATHS[host]
+                _put(project, path, _unrelated_config(host))
+                self._cli(project, host, "install", GATEWAY, ORCHESTRATOR)
+                config = project / path
+                if host == "codex":
+                    content = config.read_text()
+                    edit = content.replace('command = "other"', 'command = "updated"')
+                    edit = "\n".join(
+                        line
+                        for line in edit.split("\n")
+                        if not line.startswith("CODEX_PROJECT_ROOT")
+                    )
+                else:
+                    data = json.loads(config.read_text())
+                    data["mcpServers"]["third-party"]["command"] = "updated"
+                    del data["mcpServers"][GATEWAY]["env"]["CODEX_PROJECT_ROOT"]
+                    edit = json.dumps(data)
+                _put(project, path, edit)
+                drifted = _tree(project)
+                self._cli(project, host, "verify", GATEWAY, success=False)
+                self.assertEqual(_tree(project), drifted)
+                self._cli(project, host, "repair", GATEWAY)
+                self._cli(project, host, "verify", GATEWAY, ORCHESTRATOR)
+                self._cli(project, host, "uninstall", GATEWAY, ORCHESTRATOR)
+                self.assertEqual(
+                    _servers(project, host), {"third-party": {"command": "updated"}}
+                )
+                if host == "codex":
+                    self.assertIn("# keep this comment\n", config.read_text())
+                else:
+                    self.assertTrue(json.loads(config.read_text())["external"])
+                uninstalled = _tree(project)
+                self._cli(project, host, "uninstall", GATEWAY, ORCHESTRATOR)
+                self.assertEqual(_tree(project), uninstalled)
+
+    def test_conflicts_reject_the_entire_request(self):
+        for host in HOSTS:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                path = mcp.CONFIG_PATHS[host]
+                edit = (
+                    f'[mcp_servers.{GATEWAY}]\ncommand = "user-owned"\n'
+                    if host == "codex"
+                    else json.dumps(
+                        {"mcpServers": {GATEWAY: {"command": "user-owned"}}}
+                    )
+                )
+                _put(project, path, edit)
+                before = _tree(project)
+                for operation in ("install", "adopt", "repair", "uninstall"):
+                    self._cli(
+                        project, host, operation, GATEWAY, ORCHESTRATOR, success=False
+                    )
+                    self.assertEqual(_tree(project), before)
+
+    def test_changed_owned_value_is_preserved(self):
+        for host in HOSTS:
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                self._cli(project, host, "install", GATEWAY)
+                path = mcp.CONFIG_PATHS[host]
+                self.assertEqual(
+                    set(_tree(project)),
+                    {path, Path(f".codex-workflows/mcp-{host}.json")},
+                )
+                edit = (
+                    (project / path).read_text().replace('"python3"', '"user-command"')
+                )
+                _put(project, path, edit)
+                before = _tree(project)
+                for operation in ("repair", "uninstall"):
+                    self._cli(project, host, operation, GATEWAY, success=False)
+                    self.assertEqual(_tree(project), before)
+
+    def test_missing_registration_can_be_repaired_after_interrupted_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            store = mcp._store
+
+            def store_until_config(project, snapshot, content):
+                if snapshot.path.name == "mcp.json":
+                    raise OSError("interrupted config write")
+                return store(project, snapshot, content)
+
+            argv = [
+                "mcp",
+                "install",
+                "--dest",
+                str(project),
+                "--host",
+                "cursor",
+                "--server",
+                GATEWAY,
+            ]
+            with (
+                patch.object(mcp, "_store", side_effect=store_until_config),
+                patch.object(sys, "argv", argv),
+            ):
+                self.assertEqual(mcp.main(), 1)
+            self.assertFalse((project / ".cursor/mcp.json").exists())
+            self._cli(project, "cursor", "repair", GATEWAY)
+            self._cli(project, "cursor", "verify", GATEWAY)
+
+    def test_simultaneous_installs_preserve_both_registrations(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            ThreadPoolExecutor() as executor,
+        ):
+            project = Path(directory)
+            futures = (
+                executor.submit(self._cli, project, "cursor", "install", ORCHESTRATOR),
+                executor.submit(self._cli, project, "cursor", "install", GATEWAY),
+            )
+            for future in futures:
+                future.result(timeout=15)
+            self._cli(project, "cursor", "verify", GATEWAY, ORCHESTRATOR)
+
+    def test_noncanonical_toml_conflict_keeps_file_intact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = mcp.CONFIG_PATHS["codex"]
+            expected = owned_mcp_servers(ROOT, project)[GATEWAY]
+            args = json.dumps(expected["args"])
+            env = ", ".join(
+                f"{key} = {json.dumps(value)}" for key, value in expected["env"].items()
+            )
+            entry = (
+                f'{GATEWAY} = {{command = "python3", args = {args}, env = {{{env}}}}}'
+            )
+            _put(project, path, f"[mcp_servers]\n{entry}\n")
+            before = _tree(project)
+            result = self._cli(project, "codex", "adopt", GATEWAY, success=False)
+            self.assertIn("Cannot safely edit", result.stderr)
+            self.assertEqual(_tree(project), before)
+
+    def test_malformed_config_and_repeated_host_fail_without_writes(self):
+        bad = {
+            "claude": '{"mcpServers":null}',
+            "codex": "[mcp_servers\n",
+            "cursor": '{"mcpServers":{},"mcpServers":{}}',
+        }
+        for host, invalid in bad.items():
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                _put(project, mcp.CONFIG_PATHS[host], invalid)
+                before = _tree(project)
+                self._cli(project, host, "install", GATEWAY, success=False)
+                self._cli(
+                    project,
+                    host,
+                    "install",
+                    GATEWAY,
+                    extra=("--host", host),
+                    success=False,
+                )
+                self.assertEqual(_tree(project), before)
+
+    def test_release_launchers_work_from_project_with_existing_gateway_bindings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sandbox = Path(directory)
+            archive = build_release_package(repo_root=ROOT, output_dir=sandbox)
+            manifest = json.loads((ROOT / "codex-workflows-plugin.json").read_text())
+            self.assertEqual(
+                archive.name, f"{manifest['name']}-{manifest['version']}.zip"
+            )
+            fake_pr = {
+                "number": 17,
+                "title": "Configured repository",
+                "url": "https://github.com/example/demo/pull/17",
+                "headRefName": "feature/17",
+                "baseRefName": "main",
+                "state": "OPEN",
+            }
+            _put(
+                sandbox,
+                "bin/gh",
+                (
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "assert sys.argv[1:6] == ['pr', 'view', '17', '-R', 'example/demo']\n"
+                    f"print({json.dumps(fake_pr)!r})\n"
+                ),
+            )
+            (sandbox / "bin/gh").chmod(0o700)
+            release = sandbox / "release 🚀"
+            with zipfile.ZipFile(archive) as package:
+                package.extractall(release)
+            project = sandbox / "project"
+            integration_path = ".codex-workflows/integrations.json"
+            payload = {
+                "schemaVersion": 1,
+                "tracker": {"adapter": "local_tracker"},
+                "scm": {"adapter": "github", "owner": "example", "repo": "demo"},
+                "branchTemplate": "feature/{key}-{slug}",
+                "tracking": {"mode": "skipped"},
+            }
+            _put(project, integration_path, json.dumps(payload, indent=2))
+            _put(
+                project, integration_path + ".last-good", json.dumps(payload, indent=2)
+            )
+            before = _tree(project)
+            self._cli(
+                project, "codex", "install", ORCHESTRATOR, GATEWAY, from_root=release
+            )
+            self._cli(
+                project, "codex", "verify", ORCHESTRATOR, GATEWAY, from_root=release
+            )
+            servers = _servers(project, "codex")
+            self.assertEqual(servers, owned_mcp_servers(release, project))
+            self.assertEqual(
+                Path(servers[GATEWAY]["env"]["CODEX_PROJECT_ROOT"]), project
+            )
+            for name, config in servers.items():
+                with self.subTest(server=name):
+                    messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize"}]
+                    if name == GATEWAY:
+                        messages.append(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "tools/call",
+                                "params": {"name": "workflow_tracking_status"},
+                            }
+                        )
+                        messages.append(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": 3,
+                                "method": "tools/call",
+                                "params": {
+                                    "name": "scm_get_pull_request",
+                                    "arguments": {"ref": "17"},
+                                },
+                            }
+                        )
+                    run = subprocess.run(
+                        [config["command"], *config["args"]],
+                        cwd=project,
+                        env={
+                            **{
+                                key: val
+                                for key, val in os.environ.items()
+                                if key != "CODEX_WORKFLOWS_CONFIG"
+                            },
+                            **config["env"],
+                            "PATH": f"{sandbox / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                        },
+                        input="".join(json.dumps(msg) + "\n" for msg in messages),
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    replies = [json.loads(line) for line in run.stdout.splitlines()]
+                    self.assertEqual(replies[0]["result"]["serverInfo"]["name"], name)
+                    if name == GATEWAY:
+                        status = json.loads(replies[1]["result"]["content"][0]["text"])
+                        self.assertEqual(
+                            status,
+                            {
+                                "mode": "skipped",
+                                "enabled": False,
+                                "adapter": "local_tracker",
+                            },
+                        )
+                        pr = json.loads(replies[2]["result"]["content"][0]["text"])
+                        self.assertEqual(pr["url"], fake_pr["url"])
+            after = _tree(project)
+            self.assertEqual({key: after[key] for key in before}, before)
+
+
+if __name__ == "__main__":
+    unittest.main()

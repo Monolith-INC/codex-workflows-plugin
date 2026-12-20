@@ -32,6 +32,8 @@ _MANAGED_HOOK_MARKERS = (
 )
 
 _RUNTIME_DIRS = ["scripts", "skills", "commands"]
+MCP_HOSTS = ("claude", "codex", "cursor")
+
 
 _INTERACTIVE_AZURE_DEVOPS_ENV_VARS = [
     "DISPLAY",
@@ -41,6 +43,10 @@ _INTERACTIVE_AZURE_DEVOPS_ENV_VARS = [
     "XDG_RUNTIME_DIR",
     "BROWSER",
 ]
+
+
+def mcp_receipt_name(host: str) -> str:
+    return f"mcp-{host}.json"
 
 
 def default_install_dir(project_dest: Path) -> Path:
@@ -85,6 +91,7 @@ def _preserve_project_config(dest: Path) -> dict[str, bytes]:
         "integrations.json",
         "integrations.json.last-good",
         "selected-safeguards.generated.md",
+        *(mcp_receipt_name(host) for host in MCP_HOSTS),
     )
     files = tuple(dest / name for name in names) + tuple(
         dest.glob("integrations.json.invalid-*")
@@ -131,6 +138,30 @@ def strip_managed_hooks(config: dict, script_names: set[str]) -> dict:
     return result
 
 
+def owned_mcp_servers(install_root: Path, project_root: Path) -> dict[str, dict]:
+    """Define the two release-owned stdio registrations from absolute paths."""
+    return {
+        "agentic-orchestrator": {
+            "command": "python3",
+            "args": [
+                str(install_root / "scripts" / "orchestrator" / "run_mcp_server.py")
+            ],
+            "env": {
+                "PYTHONPATH": str(install_root),
+                "ORCHESTRATOR_SKILLS_DIR": str(install_root / "skills"),
+            },
+        },
+        "workflow-integrations": {
+            "command": "python3",
+            "args": [str(install_root / "scripts" / "integrations" / "run_gateway.py")],
+            "env": {
+                "PYTHONPATH": str(install_root),
+                "CODEX_PROJECT_ROOT": str(project_root),
+            },
+        },
+    }
+
+
 def wire_orchestrator_mcp(install_dir: Path, project_dest: Path) -> bool:
     """Wire the unchanged orchestrator and the separate integration gateway."""
     mcp_path = project_dest / ".mcp.json"
@@ -142,27 +173,7 @@ def wire_orchestrator_mcp(install_dir: Path, project_dest: Path) -> bool:
             existing = {"mcpServers": {}}
 
     servers = existing.setdefault("mcpServers", {})
-    install_root = install_dir.resolve()
-    skills_dir = install_root / "skills"
-    launcher = install_root / "scripts" / "orchestrator" / "run_mcp_server.py"
-    gateway_launcher = install_root / "scripts" / "integrations" / "run_gateway.py"
-    servers["agentic-orchestrator"] = {
-        "command": "python3",
-        "args": [str(launcher)],
-        "env": {
-            # Kept for hosts/tools that still import via ``python -m scripts…``.
-            "PYTHONPATH": str(install_root),
-            "ORCHESTRATOR_SKILLS_DIR": str(skills_dir),
-        },
-    }
-    servers["workflow-integrations"] = {
-        "command": "python3",
-        "args": [str(gateway_launcher)],
-        "env": {
-            "PYTHONPATH": str(install_root),
-            "CODEX_PROJECT_ROOT": str(project_dest.resolve()),
-        },
-    }
+    servers.update(owned_mcp_servers(install_dir.resolve(), project_dest.resolve()))
     try:
         mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         _write_codex_mcp_config(project_dest, servers)
@@ -1176,7 +1187,7 @@ def _toml_value(value) -> str:
         return str(value)
     if isinstance(value, list):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
-    return json.dumps(str(value))
+    return json.dumps(str(value), ensure_ascii=False)
 
 
 @contextmanager

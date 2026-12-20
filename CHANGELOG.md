@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.34
+
+- Add an opt-in MCP lifecycle command for Codex, Claude Code, and Cursor. Project owners can install, adopt, verify, repair, or uninstall selected registrations without wiring hooks or configuring a tracker or SCM.
+- Preserve existing bootstrap behavior and allow each host to adopt matching legacy registrations for separate management.
+
 ## 0.5.33
 
 - Protect local JSON Ready and Start writes with separate approvals, exact destination and request checks, receipt verification, and reconciliation on uncertain outcomes.
