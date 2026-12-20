@@ -235,34 +235,154 @@ class HostMcpTest(unittest.TestCase):
                     self._cli(project, host, operation, GATEWAY, success=False)
                     self.assertEqual(_tree(project), before)
 
-    def test_missing_registration_can_be_repaired_after_interrupted_install(self):
+    def _run_cursor_gateway(self, project, operation):
+        argv = [
+            "mcp",
+            operation,
+            "--dest",
+            str(project),
+            "--host",
+            "cursor",
+            "--server",
+            GATEWAY,
+        ]
+        with patch.object(sys, "argv", argv):
+            return mcp.main()
+
+    def test_concurrent_config_edit_during_install_does_not_grant_ownership(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)
+            config = mcp.CONFIG_PATHS["cursor"]
+            editor_content = json.dumps(
+                {"mcpServers": {GATEWAY: {"command": "python3"}}}
+            )
             store = mcp._store
 
-            def store_until_config(project, snapshot, content):
-                if snapshot.path.name == "mcp.json":
-                    raise OSError("interrupted config write")
-                return store(project, snapshot, content)
+            def edit_before_config_write(project, snapshot, content, **kwargs):
+                if snapshot.path == project / config:
+                    _put(project, config, editor_content)
+                return store(project, snapshot, content, **kwargs)
 
-            argv = [
-                "mcp",
-                "install",
-                "--dest",
-                str(project),
-                "--host",
-                "cursor",
-                "--server",
-                GATEWAY,
-            ]
+            with patch.object(mcp, "_store", side_effect=edit_before_config_write):
+                self.assertEqual(self._run_cursor_gateway(project, "install"), 1)
+
+            expected = {config: editor_content.encode()}
+            self.assertEqual(_tree(project), expected)
+            self._cli(project, "cursor", "uninstall", GATEWAY, success=False)
+            self.assertEqual(_tree(project), expected)
+
+    def test_config_edit_before_ownership_write_blocks_install_and_adopt(self):
+        config = mcp.CONFIG_PATHS["cursor"]
+        editor_content = json.dumps({"mcpServers": {GATEWAY: {"command": "python3"}}})
+        store = mcp._store
+
+        def edit_before_receipt_write(project, snapshot, content, **kwargs):
+            if snapshot.path.name == "mcp-cursor.json":
+                _put(project, config, editor_content)
+            return store(project, snapshot, content, **kwargs)
+
+        for operation in ("install", "adopt"):
             with (
-                patch.object(mcp, "_store", side_effect=store_until_config),
-                patch.object(sys, "argv", argv),
+                self.subTest(operation=operation),
+                tempfile.TemporaryDirectory() as directory,
             ):
-                self.assertEqual(mcp.main(), 1)
-            self.assertFalse((project / ".cursor/mcp.json").exists())
-            self._cli(project, "cursor", "repair", GATEWAY)
+                project = Path(directory)
+                if operation == "adopt":
+                    entry = owned_mcp_servers(ROOT, project)[GATEWAY]
+                    _put(project, config, json.dumps({"mcpServers": {GATEWAY: entry}}))
+
+                with patch.object(mcp, "_store", side_effect=edit_before_receipt_write):
+                    self.assertEqual(self._run_cursor_gateway(project, operation), 1)
+
+                expected = {config: editor_content.encode()}
+                self.assertEqual(_tree(project), expected)
+                self._cli(project, "cursor", "uninstall", GATEWAY, success=False)
+                self.assertEqual(_tree(project), expected)
+
+    def test_interrupted_install_requires_adoption_before_verify_or_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            config = mcp.CONFIG_PATHS["cursor"]
+            store = mcp._store
+
+            def fail_receipt_write(project, snapshot, content, **kwargs):
+                if snapshot.path.name == "mcp-cursor.json":
+                    raise OSError("interrupted ownership write")
+                return store(project, snapshot, content, **kwargs)
+
+            with patch.object(mcp, "_store", side_effect=fail_receipt_write):
+                self.assertEqual(self._run_cursor_gateway(project, "install"), 1)
+
+            unmanaged = _tree(project)
+            self.assertEqual(set(unmanaged), {config})
+            self.assertEqual(
+                _servers(project, "cursor")[GATEWAY],
+                owned_mcp_servers(ROOT, project)[GATEWAY],
+            )
+            for operation in ("install", "verify", "repair", "uninstall"):
+                self._cli(project, "cursor", operation, GATEWAY, success=False)
+                self.assertEqual(_tree(project), unmanaged)
+            self._cli(project, "cursor", "adopt", GATEWAY)
+            self.assertEqual((project / config).read_bytes(), unmanaged[config])
             self._cli(project, "cursor", "verify", GATEWAY)
+            self._cli(project, "cursor", "uninstall", GATEWAY)
+            self.assertEqual(_servers(project, "cursor"), {})
+
+    def test_codex_repairs_or_uninstalls_an_empty_generated_env_table(self):
+        for operation in ("repair", "uninstall"):
+            with (
+                self.subTest(operation=operation),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                project = Path(directory)
+                config = mcp.CONFIG_PATHS["codex"]
+                unrelated = _unrelated_config("codex")
+                _put(project, config, unrelated)
+                self._cli(project, "codex", "install", GATEWAY)
+                original = (project / config).read_text()
+                drifted = "".join(
+                    line
+                    for line in original.splitlines(keepends=True)
+                    if not line.startswith(("CODEX_PROJECT_ROOT", "PYTHONPATH"))
+                )
+                _put(project, config, drifted)
+                self.assertEqual(_servers(project, "codex")[GATEWAY]["env"], {})
+                self._cli(project, "codex", operation, GATEWAY)
+                self.assertTrue((project / config).read_text().startswith(unrelated))
+                if operation == "repair":
+                    self._cli(project, "codex", "verify", GATEWAY)
+                else:
+                    self.assertEqual(
+                        _servers(project, "codex"),
+                        {"third-party": {"command": "other"}},
+                    )
+
+    def test_lossy_json_numbers_are_rejected_without_writes(self):
+        for host in ("claude", "cursor"):
+            for number in ("1e400", "1e-400", "0.100000000000000000001"):
+                with (
+                    self.subTest(host=host, number=number),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    project = Path(directory)
+                    config = '{"mcpServers":{"third-party":{"timeout":' + number + "}}}"
+                    _put(project, mcp.CONFIG_PATHS[host], config)
+                    before = _tree(project)
+                    result = self._cli(project, host, "install", GATEWAY, success=False)
+                    self.assertIn("Cannot preserve JSON number", result.stderr)
+                    self.assertEqual(_tree(project), before)
+
+    def test_safe_json_numbers_survive_updates(self):
+        for host in ("claude", "cursor"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                config = '{"mcpServers":{"third-party":{"timeout":0.15,"options":[9007199254740993,-0]}}}'
+                _put(project, mcp.CONFIG_PATHS[host], config)
+                self._cli(project, host, "install", GATEWAY)
+                other = _servers(project, host)["third-party"]
+                self.assertEqual(other["timeout"], 0.15)
+                self.assertEqual(other["options"][0], 9007199254740993)
+                self.assertEqual(str(other["options"][1]), "-0.0")
 
     def test_simultaneous_installs_preserve_both_registrations(self):
         with (

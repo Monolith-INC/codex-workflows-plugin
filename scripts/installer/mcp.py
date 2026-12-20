@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import stat
 import sys
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from itertools import accumulate, islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -112,9 +114,29 @@ def _invalid_constant(value: str) -> None:
     raise ValueError(f"Invalid JSON value: {value}.")
 
 
+def _json_int(value: str) -> int | float:
+    return -0.0 if value == "-0" else int(value)
+
+
+def _json_float(value: str) -> float:
+    number = float(value)
+    message = "Cannot preserve JSON number without changing its value."
+    try:
+        # Compare decimal values before and after JSON serialization.
+        if math.isfinite(number) and Decimal(value) == Decimal(repr(number)):
+            return number
+    except InvalidOperation as exc:
+        raise ValueError(message) from exc
+    raise ValueError(message)
+
+
 def _read_object(content: str) -> dict:
     data = json.loads(
-        content, object_pairs_hook=_unique_object, parse_constant=_invalid_constant
+        content,
+        object_pairs_hook=_unique_object,
+        parse_constant=_invalid_constant,
+        parse_int=_json_int,
+        parse_float=_json_float,
     )
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object.")
@@ -162,7 +184,7 @@ def _strip_codex_blocks(content: str, previous: dict, names: frozenset[str]) -> 
     headers = {
         f"[mcp_servers.{name}{suffix}]" for name in names for suffix in ("", ".env")
     }
-    generated = {
+    generated = headers | {
         line
         for name in names
         if name in previous and isinstance(previous[name], dict)
@@ -210,7 +232,7 @@ def _render_config(
 
 
 def _json_text(data: dict) -> str:
-    return json.dumps(data, indent=2) + "\n"
+    return json.dumps(data, indent=2, allow_nan=False) + "\n"
 
 
 def _read_receipt(snapshot: Snapshot, known: dict) -> dict[str, str]:
@@ -245,26 +267,37 @@ def _snapshot(project: Path, relative: Path) -> Snapshot:
     return Snapshot(path, path.read_bytes() if path.is_file() else None)
 
 
-def _store(project: Path, snapshot: Snapshot, content: str) -> None:
-    if snapshot.text == content:
-        return
+def _check_snapshot(project: Path, snapshot: Snapshot) -> None:
     if _snapshot(project, snapshot.path.relative_to(project)) != snapshot:
         raise ValueError(f"MCP configuration changed while editing: {snapshot.path}.")
+
+
+def _store(
+    project: Path, snapshot: Snapshot, content: str, *, requires: Snapshot | None = None
+) -> Snapshot:
+    if snapshot.text == content:
+        return snapshot
+    _check_snapshot(project, snapshot)
     mode = (
         stat.S_IMODE(snapshot.path.stat().st_mode)
         if snapshot.content is not None
         else 0o600
     )
     snapshot.path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = content.encode("utf-8")
     with NamedTemporaryFile(dir=snapshot.path.parent, delete=False) as temporary:
         staged = Path(temporary.name)
         try:
-            temporary.write(content.encode("utf-8"))
+            temporary.write(encoded)
             temporary.close()
             staged.chmod(mode)
+            _check_snapshot(project, snapshot)
+            if requires is not None:
+                _check_snapshot(project, requires)
             staged.replace(snapshot.path)
         finally:
             staged.unlink(missing_ok=True)
+    return Snapshot(snapshot.path, encoded)
 
 
 def _check_launcher(name: str, registration: Registration) -> None:
@@ -358,15 +391,10 @@ def _manage(args: argparse.Namespace, project: Path, runtime: Path) -> None:
         if revised_receipt != receipt
         else receipt_file.text
     )
-    # Own new entries before writing them. Remove old entries before forgetting
-    # ownership, so repair or uninstall can safely resume an interrupted write.
-    writes = (
-        ((config, rendered), (receipt_file, ownership))
-        if args.operation == "uninstall"
-        else ((receipt_file, ownership), (config, rendered))
-    )
-    for snapshot, content in writes:
-        _store(project, snapshot, content)
+    # Publish the host configuration first. If a new receipt write fails, the
+    # installed entries stay unmanaged until the user explicitly adopts them.
+    stored_config = _store(project, config, rendered)
+    _store(project, receipt_file, ownership, requires=stored_config)
     print(f"{args.operation}: {host}: {', '.join(names)} ({config.path})")
 
 
