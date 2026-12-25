@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.1
+
+- Preserve Codex per-tool approval settings when verifying or repeating install for an already-owned registration. Continue rejecting changed launcher definitions and unknown settings.
+
 ## 0.5.34
 
 - Add an opt-in MCP lifecycle command for Codex, Claude Code, and Cursor. Project owners can install, adopt, verify, repair, or uninstall selected registrations without wiring hooks or configuring a tracker or SCM.

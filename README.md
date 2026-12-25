@@ -96,9 +96,10 @@ reports the conflict.
   `--runtime-dir /absolute/path/to/your-app/.codex-workflows`. Repeat for each
   host you want to manage. Existing server entries stay in place.
 - `verify` reads ownership, compares the selected entries with the recorded
-  runtime definitions, and checks the launcher files. Restart the host after
-  changes. Codex requires project trust, and Claude Code handles project-server
-  approval in the client.
+  runtime definitions, and checks the launcher files. On Codex, supported
+  per-tool approval settings on already-owned entries are preserved during
+  verification and repeat install. Restart the host after changes. Codex requires
+  project trust, and Claude Code handles project-server approval in the client.
 - `repair` restores missing owned entries or fields. It reports a conflict
   when an owned value changed or a user added fields inside its entry.
 - `uninstall` removes selected owned registrations and clears their ownership
