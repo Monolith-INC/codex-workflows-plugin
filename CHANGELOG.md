@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.9
+
+- Resolve the original Story alias only through a verified native migration receipt and return its canonical continuation reference.
+
 ## 0.5.35-dev.8
 
 - Persist native guarded activation with the existing compact grant and checkpoint journal when the selected local provider is CWP. Preserve the native Ready/Start sequence and reject generic activation-receipt publication.

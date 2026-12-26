@@ -244,6 +244,10 @@ class ActiveMigrationTest(unittest.TestCase):
         self.assertEqual(verified["migrationDigest"], initial["approvalDigest"])
         result = self.call("tracker_resume_story", {"ref": migrated["id"]})
         self.assertEqual(result["next"], "implement-work")
+        alias = self.call("tracker_resume_story", {"ref": self.old_ref})
+        self.assertEqual(alias["id"], migrated["id"])
+        self.assertEqual(alias["previousId"], self.old_ref)
+        self.assertEqual(alias["migrationDigest"], initial["approvalDigest"])
         self.git("checkout", "-qb", "user-story/OTHER-story")
         with self.assertRaises(IntegrationError):
             self.call("tracker_resume_story", {"ref": migrated["id"]})
