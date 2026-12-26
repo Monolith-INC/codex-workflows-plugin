@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.4
+
+- Reuse the compact request-digest grant for configured checkpoint connections that opt in, preserving the complete guarded request on the provider transport.
+
 ## 0.5.35-dev.3
 
 - Accept canonical local tracker UUID keys throughout native branch resolution and ticket-flow, preserving existing numeric and prefixed keys.

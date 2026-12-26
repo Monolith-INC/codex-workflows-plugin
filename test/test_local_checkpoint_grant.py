@@ -101,3 +101,29 @@ class LocalCheckpointGrantTests(unittest.TestCase):
                     self.store.checkpoint_scope.return_value,
                     {**self.request, "to": "ready"},
                 )
+
+    def test_configured_digest_grant_keeps_large_request_out_of_environment(self):
+        request = {"ref": "STORY-1", "to": "in_progress", "content": "é" * 100_000}
+        connection = {
+            "command": "local",
+            "grantEnv": "TEST_GRANT",
+            "tool": "commit_checkpoint",
+            "grantMode": "requestDigest",
+        }
+        config = SimpleNamespace(tracker={"checkpointConnection": connection})
+        with patch.object(story_ready, "client_from_connection") as factory:
+            story_ready._write(
+                config, self.store.checkpoint_scope.return_value, request
+            )
+            grant = factory.call_args.kwargs["environment"]["TEST_GRANT"]
+            self.assertLess(len(grant.encode()), 256)
+            self.assertEqual(
+                json.loads(grant),
+                {
+                    "destination": "file:///board",
+                    "requestDigest": story_ready.digest(request),
+                },
+            )
+            factory.return_value.call.assert_called_once_with(
+                "commit_checkpoint", {"request": request}
+            )

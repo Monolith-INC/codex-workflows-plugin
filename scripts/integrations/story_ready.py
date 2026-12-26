@@ -422,6 +422,10 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
             "unsupported_capability", "Configure a guarded checkpoint connection."
         )
     env_name, tool = connection.get("grantEnv"), connection.get("tool")
+    grant_mode = connection.get("grantMode", "request")
+    if grant_mode not in ("request", "requestDigest"):
+        raise IntegrationError("invalid_config", "Unknown checkpoint grant mode.")
+    compact_grant = story_grant or grant_mode == "requestDigest"
     if (
         not isinstance(env_name, str)
         or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", env_name)
@@ -436,7 +440,7 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
             "destination": scope["destination"],
             **(
                 {"requestDigest": digest(request)}
-                if story_grant
+                if compact_grant
                 else {"request": request}
             ),
         },
