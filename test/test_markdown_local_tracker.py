@@ -14,9 +14,23 @@ from scripts.integrations.local_tracker import (
     LocalTrackerStore,
     _publish_markdown,
 )
-from scripts.integrations.markdown_tracker import complete, completion_verified, shape
+from scripts.integrations.markdown_record import encode_header
+from scripts.integrations.markdown_tracker import (
+    complete,
+    completion_verified,
+    read_record,
+    shape,
+    split_frontmatter,
+)
 
 TOOLKIT = os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")
+
+
+def edited(document, **changes):
+    _, body = split_frontmatter(document)
+    return (
+        "---\n" + encode_header({**read_record(document), **changes}) + "---\n" + body
+    )
 
 
 def create_concurrently(directory):
@@ -141,7 +155,7 @@ class MarkdownGatewayTests(unittest.TestCase):
                     {"ref": key, "state": "done"},
                     project_root=root,
                 )
-            path = next(root.rglob("STORY-0001.md"))
+            path = next(root.rglob("user-story-0001-*.md"))
             path.write_text(
                 path.read_text().replace(
                     "## Definition of Done\n\n- [ ] @TODO",
@@ -175,13 +189,13 @@ class MarkdownGatewayTests(unittest.TestCase):
             item = store.create_work_item(
                 "user_story", "One --- Two", "Description --- value"
             )
-            path = next(Path(directory).rglob("STORY-0001.md"))
+            path = next(Path(directory).rglob("user-story-0001-*.md"))
             path.write_text(
                 path.read_text()
                 + "\n## Notes\n\ntracker_record: keep this note\n\n  unusual spacing  \n\n## Custom section\n\nLocal authored prose.\n"
             )
-            store.transition_work_item(item.key, "ready")
-            updated = next(Path(directory).rglob("STORY-0001.md")).read_text()
+            store.transition_work_item(item.key, "canceled")
+            updated = next(Path(directory).rglob("user-story-0001-*.md")).read_text()
             self.assertIn("tracker_record: keep this note", updated)
             self.assertIn(
                 "  unusual spacing  \n\n## Custom section\n\nLocal authored prose.",
@@ -189,6 +203,50 @@ class MarkdownGatewayTests(unittest.TestCase):
             )
             self.assertEqual(
                 store.get_work_item(item.key).description, "Description --- value"
+            )
+
+    def test_accepts_already_shaped_agile_document_without_nested_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": directory,
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": TOOLKIT,
+                }
+            )
+            # Generate a canonical document via the real pinned toolkit (not CWP's approximation).
+            import subprocess
+
+            result = subprocess.run(
+                [TOOLKIT, "managed-artifact"],
+                input=json.dumps(
+                    {
+                        "operation": "shape",
+                        "item": {
+                            "id": "9",
+                            "type": "User Story",
+                            "title": "Accepted story",
+                            "state": "backlog",
+                            "language": "en",
+                            "fields": {"ORIGINAL_DESCRIPTION": "Accepted input"},
+                        },
+                    }
+                ),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            document = json.loads(result.stdout)["document"]
+            item = store.create_work_item("user_story", "Accepted story", document)
+            path, _ = store._find_record(item.id)
+            self.assertEqual(
+                split_frontmatter(path.read_text())[1], split_frontmatter(document)[1]
+            )
+            self.assertEqual(store.get_work_item(item.id).description, document)
+            store.transition_work_item(item.id, "canceled")
+            self.assertEqual(
+                split_frontmatter(store._find_record(item.id)[0].read_text())[1],
+                split_frontmatter(document)[1],
             )
 
     def test_parallel_creates_allocate_distinct_keys(self):
@@ -207,7 +265,7 @@ class MarkdownGatewayTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Conflict", "")
-            path = next(Path(directory).rglob("STORY-0001.md"))
+            path = next(Path(directory).rglob("user-story-0001-*.md"))
 
             def change(toolkit, record, before):
                 result = shape(toolkit, record, before)
@@ -218,9 +276,9 @@ class MarkdownGatewayTests(unittest.TestCase):
                 patch("scripts.integrations.local_tracker.shape", side_effect=change),
                 self.assertRaises(IntegrationError),
             ):
-                store.transition_work_item(item.key, "ready")
+                store.transition_work_item(item.key, "canceled")
             self.assertIn("External edit", path.read_text())
-            target = Path(directory) / ".local-tracker" / "ready" / path.name
+            target = Path(directory) / ".local-tracker" / "canceled" / path.name
             target.write_text("occupied")
             with self.assertRaises(IntegrationError):
                 _publish_markdown(path, target, path.read_text(), "replacement")
@@ -237,7 +295,7 @@ class MarkdownGatewayTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Indented example", "")
-            path = next(Path(directory).rglob("STORY-0001.md"))
+            path = next(Path(directory).rglob("user-story-0001-*.md"))
             before = path.read_text().replace(
                 "## Definition of Done\n\n- [ ] @TODO",
                 "## Definition of Done\n\n    - [x] Example",
@@ -262,7 +320,7 @@ class MarkdownGatewayTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Final gate", "")
-            path = next(Path(directory).rglob("STORY-0001.md"))
+            path = next(Path(directory).rglob("user-story-0001-*.md"))
             path.write_text(
                 path.read_text().replace(
                     "## Definition of Done\n\n- [ ] @TODO",
@@ -319,14 +377,13 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Old title", "")
-            path = store.root / "backlog" / f"{item.key}.md"
-            before = path.read_text().replace(
-                'title: "Old title"', 'title: "New title"'
-            )
+            path = store._find_record(item.key)[0]
+            before = edited(path.read_text(), title="New title")
             before += "\n## Authored\n\n  Keep this spacing.  \n"
             path.write_text(before)
             self.assertEqual(store.reconcile_markdown(), [item.key])
-            after = path.read_text()
+            after = store._find_record(item.key)[0].read_text()
+            self.assertFalse(path.exists())
             self.assertEqual(
                 after.split("---\n", 2)[2],
                 before.split("---\n", 2)[2].replace(
@@ -345,17 +402,18 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Old title", "")
-            path = store.root / "backlog" / f"{item.key}.md"
+            path = store._find_record(item.key)[0]
             before = (
-                path.read_text()
-                .replace('title: "Old title"', 'title: "New title"')
-                .replace("# Old title\n", "# New title\n", 1)
+                edited(path.read_text(), title="New title").replace(
+                    "# Old title\n", "# New title\n", 1
+                )
                 + "\n## Authored\n\n  Preserve spacing.  \n"
             )
             path.write_text(before)
             self.assertEqual(store.reconcile_markdown(), [item.key])
             self.assertEqual(
-                path.read_text().split("---\n", 2)[2], before.split("---\n", 2)[2]
+                store._find_record(item.key)[0].read_text().split("---\n", 2)[2],
+                before.split("---\n", 2)[2],
             )
             self.assertEqual(store.get_work_item(item.key).title, "New title")
 
@@ -396,11 +454,9 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Old title", "")
-            path = store.root / "backlog" / f"{item.key}.md"
-            before = (
-                path.read_text()
-                .replace('title: "Old title"', 'title: "New title"')
-                .replace("# Old title\n", "# Authored heading\n", 1)
+            path = store._find_record(item.key)[0]
+            before = edited(path.read_text(), title="New title").replace(
+                "# Old title\n", "# Authored heading\n", 1
             )
             path.write_text(before)
             with self.assertRaises(IntegrationError) as failure:
@@ -428,14 +484,14 @@ class BoardReconciliationTests(unittest.TestCase):
             note = store.root / "Inbox" / "Team notes.md"
             note.write_text("Unmanaged note\n")
             item = store.create_work_item("user_story", "Managed", "")
-            original = store.root / "Inbox" / f"{item.key}.md"
+            original = store._find_record(item.key)[0]
             linked = store.root / "Inbox" / "Links.md"
-            linked.write_text(f"[item]({item.key}.md)\n")
+            linked.write_text(f"[item]({original.name})\n")
             moved = store.root / "Ready" / original.name
             original.rename(moved)
             self.assertEqual(store.reconcile_markdown(), [item.key])
             self.assertEqual(store.get_work_item(item.key).state.value, "ready")
-            self.assertIn(f"../Ready/{item.key}.md", linked.read_text())
+            self.assertIn(f"../Ready/{original.name}", linked.read_text())
             self.assertEqual(note.read_text(), "Unmanaged note\n")
 
     def test_shared_sequence_survives_removed_record_and_reassigns_collision(self):
@@ -450,7 +506,7 @@ class BoardReconciliationTests(unittest.TestCase):
             first = store.create_work_item("user_story", "First", "")
             second = store.create_work_item("bug", "Second", "")
             self.assertEqual((first.key, second.key), ("STORY-0001", "BUG-0002"))
-            source = store.root / "backlog" / f"{first.key}.md"
+            source = store._find_record(first.key)[0]
             duplicate = store.root / "ready" / source.name
             duplicate.write_text(source.read_text())
             with self.assertRaises(IntegrationError):
@@ -469,7 +525,7 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "One --- two", "")
-            source = store.root / "backlog" / f"{item.key}.md"
+            source = store._find_record(item.key)[0]
             source.rename(store.root / "done" / source.name)
             pending = store.get_work_item(item.key)
             self.assertEqual(pending.state.value, "backlog")
@@ -504,11 +560,11 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Links", "")
-            path = store.root / "backlog" / f"{item.key}.md"
+            path = store._find_record(item.key)[0]
             attachment = store.root / "artifacts" / "evidence.txt"
             attachment.write_bytes(b"binary\x00file")
             before = path.read_text()
-            before = before.replace('"links": []', '"links": ["[[STORY-0001]]"]')
+            before = edited(before, links=["[[STORY-0001]]"])
             protected = "<!-- abt:preserved-source:start -->\n> [[STORY-0001]]\n> [evidence](../artifacts/evidence.txt)\n<!-- abt:preserved-source:end -->"
             path.write_text(
                 before
@@ -516,10 +572,10 @@ class BoardReconciliationTests(unittest.TestCase):
                 + protected
                 + "\n\n[attachment](../artifacts/evidence.txt)\n"
             )
-            store.transition_work_item(item.key, "ready")
-            after = (store.root / "ready" / path.name).read_text()
+            store.transition_work_item(item.key, "canceled")
+            after = (store.root / "canceled" / path.name).read_text()
             self.assertIn(protected, after)
-            self.assertIn('"links": ["[[STORY-0001]]"]', after)
+            self.assertEqual(read_record(after)["links"], ["[[STORY-0001]]"])
             self.assertIn("[attachment](../artifacts/evidence.txt)", after)
             self.assertEqual(attachment.read_bytes(), b"binary\x00file")
 
@@ -533,10 +589,8 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Imported", "")
-            path = store.root / "backlog" / f"{item.key}.md"
-            document = path.read_text().replace(
-                '"links": []', '"links": [], "source_snapshot": "legacy"'
-            )
+            path = store._find_record(item.key)[0]
+            document = edited(path.read_text(), source_snapshot="legacy")
             document = document.replace("- [ ] @TODO", "- [x] Reviewed", 1)
             document = document.replace(
                 "## Definition of Done\n\n- [ ] @TODO",
@@ -563,12 +617,8 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Legacy done", "")
-            path = store.root / "backlog" / f"{item.key}.md"
-            content = (
-                path.read_text()
-                .replace('"state": "backlog"', '"state": "done"')
-                .replace('"links": []', '"links": [], "completion_pending": true')
-            )
+            path = store._find_record(item.key)[0]
+            content = edited(path.read_text(), state="done", completion_pending=True)
             done = store.root / "done" / path.name
             done.write_text(content)
             path.unlink()
@@ -587,11 +637,7 @@ class BoardReconciliationTests(unittest.TestCase):
             store.transition_work_item(item.key, "done")
             self.assertNotIn(
                 "completion_pending",
-                json.loads(
-                    __import__("re")
-                    .search(r"(?m)^tracker_record: (.+)$", done.read_text())
-                    .group(1)
-                ),
+                read_record(done.read_text()),
             )
 
     def test_real_toolkit_source_and_local_check_complete(self):
@@ -604,7 +650,7 @@ class BoardReconciliationTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Imported", "")
-            path = store.root / "backlog" / f"{item.key}.md"
+            path = store._find_record(item.key)[0]
             record = dict(item.provider_data)
             record["source"] = {
                 "provenance": "file:fixture:42",
@@ -698,14 +744,10 @@ class ProvenancePolicyTests(unittest.TestCase):
                 }
             )
             item = store.create_work_item("user_story", "Older import", "")
-            path = store.root / "backlog" / f"{item.key}.md"
-            before = (
-                path.read_text()
-                .replace('"links": []', '"links": [], "source_snapshot": "old source"')
-                .replace(
-                    "## Definition of Done\n\n- [ ] @TODO",
-                    "## Definition of Done\n\n- [x] Copied source check",
-                )
+            path = store._find_record(item.key)[0]
+            before = edited(path.read_text(), source_snapshot="old source").replace(
+                "## Definition of Done\n\n- [ ] @TODO",
+                "## Definition of Done\n\n- [x] Copied source check",
             )
             path.write_text(before)
             record = {

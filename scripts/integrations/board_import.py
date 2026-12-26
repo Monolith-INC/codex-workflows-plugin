@@ -82,36 +82,14 @@ def _attachment(project: Path, ref: str) -> dict[str, str]:
     }
 
 
-def _frontmatter(header: str) -> dict[str, str]:
-    """Read a conservative scalar-only subset; reject ambiguous YAML explicitly."""
-    fields: dict[str, str] = {}
-    for line in header.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)", line)
-        if not match or match[1] in fields:
-            raise ValueError(
-                "Unsupported or duplicate Markdown frontmatter; use top-level scalar fields."
-            )
-        value = match[2].strip()
-        if value.startswith('"'):
-            value = json.loads(value)
-            if not isinstance(value, str):
-                raise ValueError("Frontmatter value must be a string.")
-        elif value.startswith("'") and value.endswith("'") and len(value) >= 2:
-            value = value[1:-1].replace("''", "'")
-        elif (
-            not value
-            or value[0] in "[{&*!|>@`"
-            or " #" in value
-            or ": " in value
-            or value.endswith(":")
-        ):
-            raise ValueError(
-                "Unsupported Markdown frontmatter value; use a quoted scalar."
-            )
-        fields[match[1]] = value
-    return fields
+def _frontmatter(header: str) -> dict[str, Any]:
+    """Use the same packaged safe YAML parser as native Markdown storage."""
+    from .markdown_record import parse_header
+
+    try:
+        return parse_header(header)
+    except IntegrationError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _file(project: Path, scope: str, entry: dict[str, Any]) -> Source:
@@ -137,15 +115,40 @@ def _file(project: Path, scope: str, entry: dict[str, Any]) -> Source:
         if content.startswith("---") and not match:
             raise ValueError("Markdown frontmatter is not closed.")
         meta = _frontmatter(match[1]) if match else {}
-        if not isinstance(meta, dict):
-            raise ValueError("Markdown frontmatter must be a mapping.")
+        if any(
+            isinstance(meta.get(field), (dict, list, bool))
+            for field in (
+                "source_id",
+                "provider_id",
+                "title",
+                "work_item_type",
+                "kind",
+                "status",
+                "created_at",
+                "date",
+                "updated_at",
+                "parent_id",
+                "source_provider",
+                "provider",
+                "source_scope",
+            )
+        ):
+            raise ValueError("Identity and status frontmatter fields must be scalar.")
         body = content[match.end() :] if match else content
         heading = re.search(r"(?m)^#{1,6}\s+(.+)$", body)
+        managed = None
+        if "tracker_schema" in meta or "tracker_record" in meta:
+            from .markdown_record import decode_header
+
+            managed = decode_header(match[1])
         source = {
-            "id": meta.get("source_id") or meta.get("provider_id") or ref,
+            "id": (managed.get("key") if managed else None)
+            or meta.get("source_id")
+            or meta.get("provider_id")
+            or ref,
             "title": meta.get("title") or (heading[1] if heading else None),
             "kind": meta.get("work_item_type") or meta.get("kind"),
-            "description": body,
+            "description": content,
             "status": meta.get("status"),
             "created": meta.get("created_at") or meta.get("date"),
             "updated": meta.get("updated_at"),
@@ -153,6 +156,17 @@ def _file(project: Path, scope: str, entry: dict[str, Any]) -> Source:
             "provider": meta.get("source_provider") or meta.get("provider"),
             "scope": meta.get("source_scope"),
         }
+        if managed:
+            source = {
+                **source,
+                "title": managed.get("title"),
+                "kind": managed.get("kind"),
+                "status": managed.get("state"),
+                "created": managed.get("createdAt"),
+                "updated": managed.get("updatedAt"),
+                "parent": managed.get("parentId"),
+                "provider": "local",
+            }
     else:
         raise ValueError("Select Markdown or legacy JSON.")
     attachments, issues = (), ()

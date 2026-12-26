@@ -9,15 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import IntegrationError
+from .markdown_record import (
+    KINDS,
+    decode_header,
+    encode_header,
+    filename,
+    parse_header,
+    toolkit_header,
+)
 
-KINDS = {
-    "epic": "Epic",
-    "feature": "Feature",
-    "user_story": "User Story",
-    "task": "Task",
-    "bug": "Bug",
-}
-RECORD = re.compile(r"^tracker_record: (.+)$", re.MULTILINE)
 NON_CONTENT = re.compile(
     r"(?ims)<pre(?:\s[^>]*)?>.*?(?:</pre\s*>|\Z)|^ {0,3}>[^\n]*|<!--.*?(?:-->|\Z)|^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*(?:\n|\Z)|\Z)"
 )
@@ -112,21 +112,22 @@ def split_frontmatter(document: str) -> tuple[str, str]:
     return match[1], document[match.end() :]
 
 
+def managed_document(document: str) -> bool:
+    if not document.startswith(("---\n", "---\r\n")):
+        return False
+    marker = r"(?m)^(?:tracker_record|tracker_schema)\s*:"
+    try:
+        header, _ = split_frontmatter(document)
+    except IntegrationError:
+        if re.search(marker, document):
+            raise
+        return False
+    return bool(re.search(marker, header))
+
+
 def read_record(document: str) -> dict[str, Any]:
     header, _body = split_frontmatter(document)
-    matches = RECORD.findall(header)
-    match = matches[0] if len(matches) == 1 else None
-    try:
-        value = json.loads(match) if match else None
-    except json.JSONDecodeError as exc:
-        raise IntegrationError(
-            "local_storage_error", "Invalid Markdown tracker metadata."
-        ) from exc
-    if not isinstance(value, dict):
-        raise IntegrationError(
-            "local_storage_error", "Missing Markdown tracker metadata."
-        )
-    return value
+    return decode_header(header)
 
 
 def _call(toolkit: Path, request: dict[str, Any]) -> dict[str, Any]:
@@ -158,23 +159,29 @@ def preserve_body(existing: str, shaped: str, *, source: bool = False) -> str:
     """Retain local content while incorporating Toolkit's quoted source block."""
     header, shaped_body = split_frontmatter(shaped)
     _, body = split_frontmatter(existing)
-    previous_title = read_record(existing).get("title")
+    previous = read_record(existing)
+    previous_title = previous.get("title")
     new_title = read_record(shaped).get("title")
-    if previous_title != new_title:
-        old_heading = f"# {previous_title}"
-        existing_heading = re.match(r"\A[\r\n]*(#[^\r\n]*)(?=\r?\n|\Z)", body)
-        if (
-            not isinstance(previous_title, str)
-            or existing_heading is None
-            or existing_heading.group(1) not in (old_heading, f"# {new_title}")
-            or not isinstance(new_title, str)
-            or "\n" in new_title
-            or "\r" in new_title
-        ):
-            raise IntegrationError(
-                "title_merge_conflict",
-                "Cannot safely identify the managed title heading.",
-            )
+    existing_heading = re.match(r"\A[\r\n]*(#[^\r\n]*)(?=\r?\n|\Z)", body)
+    if (
+        not isinstance(new_title, str)
+        or "\n" in new_title
+        or "\r" in new_title
+        or existing_heading is None
+    ):
+        raise IntegrationError(
+            "title_merge_conflict", "Cannot safely identify the managed title heading."
+        )
+    heading = existing_heading.group(1)
+    if heading not in (f"# {previous_title}", f"# {new_title}") and (
+        not heading.startswith("# ")
+        or Path(str(previous.get("boardPath", ""))).name
+        != filename({**previous, "title": heading[2:]})
+    ):
+        raise IntegrationError(
+            "title_merge_conflict", "Cannot safely reconcile competing title edits."
+        )
+    if heading != f"# {new_title}":
         body = (
             body[: existing_heading.start(1)]
             + f"# {new_title}"
@@ -226,19 +233,50 @@ def shape(toolkit: Path, record: dict[str, Any], existing: str | None = None) ->
         request["template"] = (
             Path(__file__).parent / "templates" / (record["kind"] + ".md")
         ).read_text(encoding="utf-8")
+    # Native publication often supplies an already reviewed Agile document. Its
+    # exact accepted description remains in metadata; do not nest a complete
+    # managed document in Original Description or generate another set of gates.
+    accepted = record["description"]
+    if record.get("source") is None and accepted.startswith(("---\n", "---\r\n")):
+        header, body = split_frontmatter(accepted)
+        supplied = parse_header(header)
+        recognized = supplied.get("work_item_type") == KINDS[record["kind"]]
+        if recognized:
+            item["fields"] = {}
+        if (
+            existing is None
+            and recognized
+            and re.match(
+                r"\A[\r\n]*# " + re.escape(record["title"]) + r"(?:\r?\n|\Z)", body
+            )
+        ):
+            transport = (
+                "---\n"
+                + toolkit_header(record, transport_kind=item["type"])
+                + "---\n"
+                + body
+            )
+            try:
+                _call(
+                    toolkit, {**request, "operation": "validate", "document": transport}
+                )
+            except IntegrationError as exc:
+                if not str(exc).startswith("Managed artifact rejected request:"):
+                    raise
+                request["existing_document"] = transport
+            else:
+                return "---\n" + encode_header(record) + "---\n" + body
     if existing is not None:
-        request["existing_document"] = existing
+        _, existing_body = split_frontmatter(existing)
+        request["existing_document"] = (
+            "---\n"
+            + toolkit_header(read_record(existing), transport_kind=item["type"])
+            + "---\n"
+            + existing_body
+        )
     document = _call(toolkit, request)["document"]
-    header, body = split_frontmatter(document)
-    header = RECORD.sub("", header)
-    document = (
-        "---\ntracker_record: "
-        + json.dumps(record, ensure_ascii=True)
-        + "\n"
-        + header
-        + "---\n"
-        + body
-    )
+    _, body = split_frontmatter(document)
+    document = "---\n" + encode_header(record) + "---\n" + body
     if existing is not None:
         document = preserve_body(
             existing, document, source=record.get("source") is not None
@@ -247,7 +285,13 @@ def shape(toolkit: Path, record: dict[str, Any], existing: str | None = None) ->
         raise IntegrationError(
             "local_storage_error", "Markdown metadata did not round-trip."
         )
-    _call(toolkit, {**request, "operation": "validate", "document": document})
+    _, body = split_frontmatter(document)
+    # Preserve native Task/Bug identity in YAML while the current Toolkit shape API
+    # validates those supplied templates under its User Story transport.
+    transport_document = (
+        "---\n" + toolkit_header(record, transport_kind=item["type"]) + "---\n" + body
+    )
+    _call(toolkit, {**request, "operation": "validate", "document": transport_document})
     return document
 
 

@@ -395,7 +395,6 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
     if (
         connection is None
         and config.tracker.get("adapter") == "local_tracker"
-        and config.tracker.get("storageFormat", "json") == "json"
         and scope.get("adapter") == "local"
         and _bundled_story_connection(config, request)
     ):

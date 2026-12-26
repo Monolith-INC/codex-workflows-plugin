@@ -292,7 +292,9 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
     prior_tracker = previous.tracker if same_tracker else {}
     tracker_scope = str(prior_tracker.get("scope", ""))
     local_tracker_storage = str(prior_tracker.get("storagePolicy", "committed"))
-    local_tracker_format = str(prior_tracker.get("storageFormat", "json"))
+    local_tracker_format = str(
+        prior_tracker.get("storageFormat", "json" if same_tracker else "markdown")
+    )
     local_tracker_root = str(prior_tracker.get("root", ".local-tracker"))
     toolkit_executable = str(prior_tracker.get("toolkitExecutable", ""))
     local_tracker_lanes = prior_tracker.get("lanes")
@@ -309,13 +311,23 @@ def collect_answers(io: WizardIO, *, cwd: Path | None = None) -> WizardAnswers:
         local_tracker_format = _ask_choice(
             io,
             "Which local tracker format?",
-            [("json", "JSON (default)"), ("markdown", "Markdown (opt in)")],
+            [
+                ("markdown", "Markdown (recommended for new boards)"),
+                ("json", "JSON (legacy compatibility)"),
+            ],
             default=local_tracker_format,
         )
         if local_tracker_format == "markdown":
             from scripts.installer.bootstrap import (
                 DEFAULT_MARKDOWN_LANES,
                 markdown_preview,
+                suggested_markdown_root,
+            )
+
+            if not same_tracker or prior_tracker.get("storageFormat") != "markdown":
+                local_tracker_root = suggested_markdown_root(dest)
+            toolkit_executable = (
+                toolkit_executable or shutil.which("agile-backlog-toolkit") or ""
             )
 
             local_tracker_root = _ask(

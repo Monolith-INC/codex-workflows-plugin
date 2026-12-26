@@ -1,6 +1,8 @@
+import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.integrations import board_files
@@ -195,3 +197,71 @@ class LocalDoneActionTest(unittest.TestCase):
             self.store.commit_done_action(request)
         self.assertEqual(json.loads(path.read_text())["description"], "concurrent edit")
         self.assertIsNone(self.store.read_done_action(self.item.id, "one"))
+
+
+@unittest.skipUnless(
+    Path(os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")).is_file(),
+    "Set the released Toolkit launcher",
+)
+class MarkdownDoneActionTest(unittest.TestCase):
+    def test_markdown_correction_and_recurrence_preserve_evidence(self):
+        from scripts.integrations.done_action import snapshot_digest
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": directory,
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": os.environ["AGILE_BACKLOG_TOOLKIT_EXECUTABLE"],
+                }
+            )
+            original = store.create_work_item("user_story", "Original", "body")
+            path, _ = store._find_record(original.id)
+            path.write_text(
+                path.read_text().replace(
+                    "## Definition of Done\n\n- [ ] @TODO",
+                    "## Definition of Done\n\n- [x] Local test evidence",
+                )
+            )
+            store.transition_work_item(original.id, "done")
+            store.publish_artifact(
+                original.id, "verification", "Evidence", "preserved", "1"
+            )
+            scope = store.checkpoint_scope()
+
+            def request(action):
+                return {
+                    "originalId": original.id,
+                    "operationId": action,
+                    "action": action,
+                    "reason": "Test operation",
+                    "expectedScope": scope["scope"],
+                    "expectedDestination": scope["destination"],
+                    "snapshotDigest": snapshot_digest(
+                        store.get_work_item(original.id),
+                        tuple(store.list_artifacts(original.id)),
+                    ),
+                    **(
+                        {"title": "Recurred", "description": "Again"}
+                        if action == "recur"
+                        else {}
+                    ),
+                }
+
+            recur = request("recur")
+            result = store.commit_done_action(recur)
+            self.assertEqual(store.commit_done_action(recur), result)
+            self.assertEqual(result["itemId"], "STORY-0002")
+            self.assertEqual(
+                store.get_work_item(result["itemId"]).state.value, "backlog"
+            )
+            correction = request("correct")
+            result = store.commit_done_action(correction)
+            self.assertEqual(store.commit_done_action(correction), result)
+            self.assertEqual(
+                store.get_work_item(original.id).state.value, "in_progress"
+            )
+            self.assertEqual(
+                store.list_artifacts(original.id)[0].provider_data["content"],
+                "preserved",
+            )

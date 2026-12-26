@@ -27,9 +27,7 @@ bindings. The selected adapter maps identities, states, payloads and failures
 for its provider. The local tracker also uses an adapter. Tracker and SCM are
 selected independently; a tracker adapter does not choose the SCM.
 
-Local JSON is the default and uses the configured root and state folders; the
-local provider owns its file locking and scoped writes. Markdown storage is an
-explicit selection with additional toolkit requirements. Linear's native
+New local setups select Markdown by default, with configured visible root and state folders. Existing JSON configurations remain unchanged. The local provider owns file locking, scoped writes and guarded lifecycle receipts. Markdown requires the Agile Toolkit. Linear's native
 create and update path requires a compatible connector, configured mappings,
 and explicit `team` and `project` values in the supplied
 `--integration-config` JSON. Default Linear bootstrap alone does not set these

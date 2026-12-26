@@ -184,9 +184,17 @@ def wire_orchestrator_mcp(install_dir: Path, project_dest: Path) -> bool:
     return True
 
 
-DEFAULT_MARKDOWN_LANES = {
-    state: state for state in ("backlog", "ready", "in_progress", "done", "canceled")
-}
+DEFAULT_MARKDOWN_LANES = dict(
+    zip(
+        ("backlog", "ready", "in_progress", "done", "canceled"),
+        ("Backlog", "Ready", "Active", "Done", "Canceled"),
+        strict=True,
+    )
+)
+
+
+def suggested_markdown_root(project: Path) -> str:
+    return "AI_Codex/Tickets" if (project / "AI_Codex").is_dir() else "Tickets"
 
 
 def markdown_preview(
@@ -562,18 +570,8 @@ def configure_integrations(
     if markdown_options is not None:
         tracker_cfg = dict(payload["tracker"])
         tracker_cfg.update(markdown_options)
-        tracker_cfg["connection"] = _local_tracker_connection(
-            project_dest, runtime_dir, tracker_cfg["root"]
-        )
-        tracker_cfg["connection"]["args"].extend(
-            [
-                "--storage-format",
-                "markdown",
-                "--toolkit-executable",
-                tracker_cfg["toolkitExecutable"],
-                "--lanes",
-                json.dumps(tracker_cfg["lanes"], sort_keys=True),
-            ]
+        tracker_cfg["connection"] = _configured_local_connection(
+            project_dest, runtime_dir, tracker_cfg
         )
         payload["tracker"] = tracker_cfg
 
@@ -725,12 +723,10 @@ def _with_local_tracker_transport(
     root = str(tracker.get("root") or ".local-tracker")
     previous = tracker.get("connection")
     if previous is None:
-        tracker["connection"] = _local_tracker_connection(
-            project_dest, runtime_dir, root
+        tracker["connection"] = _configured_local_connection(
+            project_dest, runtime_dir, tracker
         )
-    elif tracker.get("storageFormat", "json") == "json" and _owned_json_connection(
-        previous, project_dest, root, tracker
-    ):
+    elif _owned_local_connection(previous, project_dest, root, tracker):
         old_runtime = Path(previous["args"][0]).resolve().parents[2]
         selected_runtime = (
             runtime_dir
@@ -740,21 +736,9 @@ def _with_local_tracker_transport(
             ).is_file()
             else old_runtime
         )
-        tracker["connection"] = _local_tracker_connection(
-            project_dest, selected_runtime, root
+        tracker["connection"] = _configured_local_connection(
+            project_dest, selected_runtime, tracker
         )
-    if (
-        previous is None
-        or tracker.get("storageFormat", "json") == "json"
-        and _owned_json_connection(previous, project_dest, root, tracker)
-    ):
-        connection = dict(tracker["connection"])
-        args = list(connection["args"])
-        if tracker.get("lanes") is not None:
-            args.extend(("--lanes", json.dumps(tracker["lanes"], sort_keys=True)))
-        if tracker.get("artifactsLane") is not None:
-            args.extend(("--artifacts-lane", tracker["artifactsLane"]))
-        tracker["connection"] = {**connection, "args": args}
     tracker["bindings"] = {
         **_local_tracker_bindings(),
         **(tracker.get("bindings") or {}),
@@ -764,10 +748,10 @@ def _with_local_tracker_transport(
     return result
 
 
-def _owned_json_connection(
+def _owned_local_connection(
     connection: object, project_dest: Path, root: str, tracker: dict | None = None
 ) -> bool:
-    """Recognize only an unmodified project-owned JSON tracker transport."""
+    """Recognize only an unmodified project-owned tracker transport."""
     if (
         not isinstance(connection, dict)
         or set(connection) != {"command", "args"}
@@ -801,23 +785,42 @@ def _owned_json_connection(
         args[: len(base)] == base
         and len(extra) % 2 == 0
         and all(
-            extra[index] in ("--lanes", "--artifacts-lane")
+            extra[index]
+            in (
+                "--lanes",
+                "--artifacts-lane",
+                "--storage-format",
+                "--toolkit-executable",
+            )
             for index in range(0, len(extra), 2)
         )
         and len(set(extra[::2])) == len(extra[::2])
-        and (not extra or tracker is None or _connection_options_match(extra, tracker))
+        and tracker is not None
+        and _connection_options_match(extra, tracker)
     )
 
 
 def _connection_options_match(extra: list[str], tracker: dict) -> bool:
     options = dict(zip(extra[::2], extra[1::2], strict=True))
     try:
+        format = tracker.get("storageFormat", "json")
         return (
-            "--lanes" not in options
-            or json.loads(options["--lanes"]) == tracker.get("lanes")
-        ) and (
-            "--artifacts-lane" not in options
-            or options["--artifacts-lane"] == tracker.get("artifactsLane")
+            options.get("--storage-format", "json") == format
+            and (
+                format != "markdown"
+                or options.get("--toolkit-executable")
+                == tracker.get("toolkitExecutable")
+            )
+            and (format == "markdown" or "--toolkit-executable" not in options)
+            and (
+                "--lanes" not in options
+                or json.loads(options["--lanes"]) == tracker.get("lanes")
+            )
+            and (
+                "--artifacts-lane" not in options
+                or options["--artifacts-lane"] == tracker.get("artifactsLane")
+            )
+            and (format != "markdown" or "--lanes" in options)
         )
     except (ValueError, TypeError):
         return False
@@ -839,6 +842,29 @@ def _local_tracker_connection(
     }
 
 
+def _configured_local_connection(
+    project_dest: Path, runtime_dir: Path | None, tracker: dict
+) -> dict:
+    connection = _local_tracker_connection(
+        project_dest, runtime_dir, str(tracker.get("root") or ".local-tracker")
+    )
+    args = list(connection["args"])
+    if tracker.get("storageFormat", "json") == "markdown":
+        args.extend(
+            (
+                "--storage-format",
+                "markdown",
+                "--toolkit-executable",
+                tracker["toolkitExecutable"],
+            )
+        )
+    if tracker.get("lanes") is not None:
+        args.extend(("--lanes", json.dumps(tracker["lanes"], sort_keys=True)))
+    if tracker.get("artifactsLane") is not None:
+        args.extend(("--artifacts-lane", tracker["artifactsLane"]))
+    return {**connection, "args": args}
+
+
 def _local_tracker_bindings() -> dict[str, str]:
     from scripts.integrations.local_tracker import LOCAL_TRACKER_BINDINGS
 
@@ -848,14 +874,7 @@ def _local_tracker_bindings() -> dict[str, str]:
 def _initialize_local_tracker(project_dest: Path, tracker: dict) -> None:
     from scripts.integrations.local_tracker import LocalTrackerStore
 
-    LocalTrackerStore({**tracker, "projectRoot": str(project_dest), "readOnly": True})
-    root = project_dest / str(tracker.get("root") or ".local-tracker")
-    root.mkdir(parents=True, exist_ok=True)
-    for state in (
-        *((tracker.get("lanes") or DEFAULT_MARKDOWN_LANES).values()),
-        tracker.get("artifactsLane") or "artifacts",
-    ):
-        (root / state).mkdir(exist_ok=True)
+    LocalTrackerStore({**tracker, "projectRoot": str(project_dest), "readOnly": False})
     _set_local_tracker_ignore(
         project_dest,
         str(tracker.get("storagePolicy") or "committed") == "ignored",
@@ -1411,13 +1430,16 @@ def main() -> int:
         help="Whether local tracker records are committed or ignored.",
     )
     parser.add_argument(
-        "--local-tracker-format", choices=("json", "markdown"), default="json"
+        "--local-tracker-format",
+        choices=("json", "markdown"),
+        default=None,
+        help="Markdown for new local setups; preserve the existing format on upgrade.",
     )
-    parser.add_argument("--local-tracker-root", default=".local-tracker")
+    parser.add_argument("--local-tracker-root", default=None)
     parser.add_argument("--toolkit-executable", default="")
     parser.add_argument(
         "--local-tracker-lanes",
-        default=json.dumps(DEFAULT_MARKDOWN_LANES),
+        default=None,
         help="JSON logical-state to folder mapping",
     )
     parser.add_argument("--confirm-markdown-tracker", action="store_true")
@@ -1525,6 +1547,59 @@ def main() -> int:
         Path(args.install_dir).expanduser().resolve()
         if args.install_dir
         else default_install_dir(dest_path).resolve()
+    )
+
+    # Select Markdown only for new local setups. A normal upgrade never changes
+    # the format, root, sharing, or lane choices of an existing tracker.
+    if (
+        not args.uninstall
+        and args.tracker == "local_tracker"
+        and args.integration_config is None
+    ):
+        from scripts.integrations.config import config_path, load_config
+
+        existing_path = config_path(dest_path)
+        previous = (
+            load_config(dest_path).tracker
+            if (
+                existing_path.is_file()
+                or existing_path.with_name(existing_path.name + ".last-good").is_file()
+            )
+            else {}
+        )
+        previous_local = previous.get("adapter") == "local_tracker"
+        if args.local_tracker_format is None and not previous_local:
+            args.local_tracker_format = "markdown"
+        if args.local_tracker_format == "markdown":
+            same_markdown = (
+                previous_local and previous.get("storageFormat") == "markdown"
+            )
+            args.local_tracker_root = args.local_tracker_root or (
+                str(previous["root"])
+                if same_markdown
+                else suggested_markdown_root(dest_path)
+            )
+            args.local_tracker_lanes = args.local_tracker_lanes or json.dumps(
+                previous.get("lanes", DEFAULT_MARKDOWN_LANES)
+                if same_markdown
+                else DEFAULT_MARKDOWN_LANES
+            )
+            args.toolkit_executable = (
+                args.toolkit_executable
+                or (str(previous.get("toolkitExecutable", "")) if same_markdown else "")
+                or (shutil.which("agile-backlog-toolkit") or "")
+            )
+            if same_markdown and not any(
+                arg == "--local-tracker-storage"
+                or arg.startswith("--local-tracker-storage=")
+                for arg in sys.argv
+            ):
+                args.local_tracker_storage = previous.get(
+                    "storagePolicy", args.local_tracker_storage
+                )
+    args.local_tracker_root = args.local_tracker_root or ".local-tracker"
+    args.local_tracker_lanes = args.local_tracker_lanes or json.dumps(
+        DEFAULT_MARKDOWN_LANES
     )
 
     markdown_options = None

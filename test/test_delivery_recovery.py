@@ -156,7 +156,11 @@ class DeliveryRecovery(unittest.TestCase):
         self.assertEqual(sets[request["checkpoint"]["kind"]], [])
         self.assertEqual(request["activeKind"], request["checkpoint"]["kind"])
         self.assertNotIn("activeRevision", request)
-        self.publish(request["checkpoint"]["kind"], result="prior")
+        with self.assertRaises(IntegrationError):
+            self.publish(request["checkpoint"]["kind"], result="prior")
+        # A real guarded receipt supersedes the previously empty receipt set.
+        self.store.commit_delivery(request)
+        self.store.transition_work_item(self.ref, "in_progress")
         with self.assertRaises(IntegrationError):
             self.store.commit_delivery(request)
 

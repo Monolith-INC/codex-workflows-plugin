@@ -17,11 +17,20 @@ from scripts.integrations.story_ready import digest, ready_checkpoint_request
 
 
 class LocalStoryCheckpointTest(unittest.TestCase):
+    storage_format = "json"
+    toolkit = ""
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.tracker = {"adapter": "local_tracker", "projectRoot": str(self.root)}
+        self.tracker = {
+            "adapter": "local_tracker",
+            "projectRoot": str(self.root),
+            "storageFormat": self.storage_format,
+        }
+        if self.storage_format == "markdown":
+            self.tracker["toolkitExecutable"] = self.toolkit
         self.store = LocalTrackerStore(self.tracker)
         self.story = self.store.create_work_item("user_story", "Story", "Criteria")
         task = self.store.create_work_item("task", "Task", "", self.story.id)
@@ -52,6 +61,13 @@ class LocalStoryCheckpointTest(unittest.TestCase):
                                 ),
                                 "--project-root",
                                 str(self.root),
+                                "--storage-format",
+                                self.storage_format,
+                                *(
+                                    ["--toolkit-executable", self.toolkit]
+                                    if self.storage_format == "markdown"
+                                    else []
+                                ),
                             ],
                         },
                         "bindings": LOCAL_TRACKER_BINDINGS,
@@ -236,7 +252,11 @@ class LocalStoryCheckpointTest(unittest.TestCase):
         )
 
     def test_ordinary_provider_writes_cannot_forge_story_checkpoints(self):
-        for kind in ("workflow-ready-checkpoint", "workflow-start-checkpoint"):
+        for kind in (
+            "workflow-ready-checkpoint",
+            "workflow-start-checkpoint",
+            "workflow-delivery-checkpoint",
+        ):
             with self.subTest(kind=kind), self.assertRaises(IntegrationError):
                 self.store.publish_artifact(
                     self.story.id, kind, "forged", "{}", "revision"
@@ -292,6 +312,150 @@ class LocalStoryCheckpointTest(unittest.TestCase):
         with self.assertRaises(IntegrationError):
             self.commit_ready(preview)
         self.assertEqual(self.store.get_work_item(self.story.id).state.value, "backlog")
+
+
+@unittest.skipUnless(
+    Path(os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")).is_file(),
+    "Set AGILE_BACKLOG_TOOLKIT_EXECUTABLE to the released toolkit",
+)
+class LocalMarkdownStoryCheckpointTest(LocalStoryCheckpointTest):
+    storage_format = "markdown"
+    toolkit = os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")
+
+    def test_keyed_create_replay(self):
+        key = "a" * 64
+        first = self.store.create_work_item(
+            "user_story", "Keyed", "Exact body", request_key=key
+        )
+        second = self.store.create_work_item(
+            "user_story", "Keyed", "Exact body", request_key=key
+        )
+        self.assertEqual(first.id, second.id)
+        self.assertEqual(self.store.find_create_request(key).id, first.id)
+        with self.assertRaises(IntegrationError):
+            self.store.create_work_item(
+                "user_story", "Different", "Exact body", request_key=key
+            )
+
+    def test_markdown_guarded_delivery_checks_local_dod_and_exact_snapshot(self):
+        from scripts.integrations.config import load_config
+        from scripts.integrations.story_delivery import _snapshot, delivery_request
+        from scripts.integrations.story_ready import checkpoint_kinds
+
+        preview = self.ready_preview()
+        self.commit_ready(preview)
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        branch = f"user-story/{self.story.key}-story"
+        subprocess.run(
+            ["git", "-C", str(self.root), "checkout", "-qb", branch], check=True
+        )
+        plan = self.call(
+            "tracker_preview_story_start",
+            {"ref": self.story.id, "readyRevision": preview["approvalDigest"]},
+        )
+        self.call(
+            "tracker_commit_story_start",
+            {"plan": plan["plan"], "approvalDigest": plan["approvalDigest"]},
+        )
+        task = self.store.list_children(self.story.id)[0]
+        task_path, _ = self.store._find_record(task.id)
+
+        def reviewed(path):
+            path.write_text(
+                path.read_text().replace(
+                    "## Definition of Done\n\n- [ ] @TODO",
+                    "## Definition of Done\n\n- [x] Reviewed local evidence",
+                )
+            )
+
+        reviewed(task_path)
+        self.store.transition_work_item(task.id, "done")
+        # Synthetic verification/review evidence exercises the real native store
+        # validator. This is not SCM shipping or production review evidence.
+        sha = "a" * 40
+        verification = json.dumps(
+            {"id": self.story.id, "revision": sha, "result": "passed"}
+        )
+        vr = "sha256:" + hashlib.sha256(verification.encode()).hexdigest()
+        review = json.dumps(
+            {
+                "id": self.story.id,
+                "revision": sha,
+                "verification": vr,
+                "decision": "accepted",
+            }
+        )
+        rr = "sha256:" + hashlib.sha256(review.encode()).hexdigest()
+        self.store.publish_artifact(
+            self.story.id,
+            "implementation-verification",
+            "Test evidence",
+            verification,
+            vr,
+        )
+        self.store.publish_artifact(
+            self.story.id, "requirements-review", "Test review", review, rr
+        )
+        parent_review = json.dumps(
+            {
+                "id": self.story.id,
+                "decision": "accepted",
+                "acceptanceCriteria": {
+                    "descriptionRevision": "sha256:"
+                    + hashlib.sha256(self.story.description.encode()).hexdigest(),
+                    "decision": "accepted",
+                },
+            }
+        )
+        self.store.publish_artifact(
+            self.story.id,
+            "parent-acceptance-review",
+            "Synthetic parent review",
+            parent_review,
+            "sha256:" + hashlib.sha256(parent_review.encode()).hexdigest(),
+        )
+        scope = self.store.checkpoint_scope()
+        proposal = _snapshot(
+            {
+                "id": self.story.id,
+                "review": rr,
+                "verification": vr,
+                "reviewedSha": sha,
+                "baseSha": "b" * 40,
+                "landedSha": "c" * 40,
+                "destination": "refs/heads/main",
+                "pullRequest": {"id": "7", "sourceRef": f"refs/heads/{branch}"},
+            },
+            self.store.get_work_item(self.story.id),
+            tuple(self.store.list_children(self.story.id)),
+            tuple(self.store.list_artifacts(self.story.id)),
+            scope,
+            {
+                "projectRevision": digest(str(self.root)),
+                "scopeRevision": digest("test-scope"),
+                "checkpointKinds": checkpoint_kinds(load_config(self.root)),
+                "landing": {"scope": scope["scope"]},
+            },
+        )
+        request = delivery_request(proposal, digest(proposal))
+        with self.assertRaises(IntegrationError):
+            self.store.commit_delivery(request)
+        self.assertEqual(
+            self.store.get_work_item(self.story.id).state.value, "in_progress"
+        )
+        path, _ = self.store._find_record(self.story.id)
+        reviewed(path)
+        with self.assertRaises(IntegrationError):
+            self.store.commit_delivery({**request, "expectedScope": "wrong"})
+        result = self.store.commit_delivery(request)
+        self.assertEqual(result["id"], self.story.id)
+        self.assertEqual(self.store.get_work_item(self.story.id).state.value, "done")
+        self.assertEqual(
+            len(
+                self.store.list_artifacts(self.story.id, "workflow-delivery-checkpoint")
+            ),
+            1,
+        )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.35-dev.5
+
+- Default new local installer setups to a visible Markdown board; preserve existing tracker choices.
+- Store native Markdown work items with strict, versioned YAML frontmatter using packaged PyYAML and descriptive names from one durable numeric sequence. Preserve legacy record reads, original source and accepted Agile documents.
+- Reuse native guarded Ready/Start/Delivery, keyed create, update, correction and recurrence paths for Markdown; recover interrupted board writes and protect versioned evidence from link edits.
+- Rebind only verified native transport definitions on upgrade. No automatic conversion of a legacy or UPF board.
+
 ## 0.5.35-dev.4
 
 - Reuse the compact request-digest grant for configured checkpoint connections that opt in, preserving the complete guarded request on the provider transport.

@@ -486,6 +486,8 @@ class TestInstallCLI(unittest.TestCase):
                 "claude",
                 "--tracker",
                 "local_tracker",
+                "--local-tracker-format",
+                "json",
                 "--local-tracker-storage",
                 "ignored",
                 "--scm",
@@ -943,12 +945,12 @@ class TestMarkdownSetup(unittest.TestCase):
                         root, bad, "committed", "/bin/true", DEFAULT_MARKDOWN_LANES
                     )
             (root / "board").mkdir()
-            (root / "board" / "ready").write_text("notes")
+            (root / "board" / DEFAULT_MARKDOWN_LANES["ready"]).write_text("notes")
             with self.assertRaisesRegex(ValueError, "directories"):
                 markdown_preview(
                     root, "board", "committed", "/bin/true", DEFAULT_MARKDOWN_LANES
                 )
-            (root / "board" / "done").symlink_to(
+            (root / "board" / DEFAULT_MARKDOWN_LANES["done"]).symlink_to(
                 root / "board", target_is_directory=True
             )
             with self.assertRaisesRegex(ValueError, "symlinks"):
@@ -1138,3 +1140,193 @@ class TestMarkdownSetup(unittest.TestCase):
             )["tracker"]
             self.assertEqual(tracker["toolkitExecutable"], str(toolkit.resolve()))
             self.assertIn(str(toolkit.resolve()), tracker["connection"]["args"])
+
+
+class TestNativeMarkdownDefault(unittest.TestCase):
+    def test_packaged_installer_defaults_to_visible_markdown_and_native_gateway(self):
+        import os
+        import subprocess
+
+        from scripts.release_packager import build_release_package
+
+        toolkit = Path(os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", ""))
+        if not toolkit.is_file():
+            self.skipTest(
+                "Set AGILE_BACKLOG_TOOLKIT_EXECUTABLE to the released toolkit"
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "project"
+            (target / "AI_Codex" / "Tickets").mkdir(parents=True)
+            archive = build_release_package(
+                repo_root=PLUGIN_ROOT, output_dir=root / "dist"
+            )
+            command = [
+                sys.executable,
+                "-m",
+                "scripts.installer.bootstrap",
+                str(archive),
+                "--dest",
+                str(target),
+                "--target",
+                "codex",
+                "--tracker",
+                "local_tracker",
+                "--scm",
+                "github",
+                "--skip-discovery",
+                "--toolkit-executable",
+                str(toolkit.resolve()),
+            ]
+            preview = subprocess.run(
+                command, capture_output=True, text=True, cwd=PLUGIN_ROOT
+            )
+            self.assertNotEqual(preview.returncode, 0)
+            self.assertIn("AI_Codex/Tickets", preview.stdout)
+            self.assertFalse((target / ".codex-workflows").exists())
+            installed = subprocess.run(
+                [*command, "--confirm-markdown-tracker"],
+                capture_output=True,
+                text=True,
+                cwd=PLUGIN_ROOT,
+            )
+            self.assertEqual(
+                installed.returncode, 0, installed.stdout + installed.stderr
+            )
+            runtime = default_install_dir(target)
+            config = json.loads((runtime / "integrations.json").read_text())["tracker"]
+            self.assertEqual(config["storageFormat"], "markdown")
+            self.assertEqual(config["root"], "AI_Codex/Tickets")
+            board = target / config["root"]
+            self.assertTrue(
+                all(
+                    (board / lane).is_dir()
+                    for lane in ("Backlog", "Ready", "Active", "Done", "Canceled")
+                )
+            )
+            self.assertFalse((target / ".local-tracker").exists())
+
+            def call(name, arguments):
+                response = subprocess.run(
+                    [
+                        sys.executable,
+                        str(runtime / "scripts/integrations/run_gateway.py"),
+                    ],
+                    cwd=target,
+                    input=json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "tools/call",
+                            "params": {"name": name, "arguments": arguments},
+                        }
+                    )
+                    + "\n",
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "CODEX_PROJECT_ROOT": str(target)},
+                )
+                self.assertEqual(response.returncode, 0, response.stderr)
+                result = json.loads(response.stdout)["result"]
+                self.assertFalse(result.get("isError"), result)
+                return json.loads(result["content"][0]["text"])
+
+            story = call(
+                "tracker_create_work_item",
+                {
+                    "kind": "user_story",
+                    "title": "Visible board",
+                    "description": "A real installed gateway operation",
+                    "requestKey": "a" * 64,
+                },
+            )
+            task = call(
+                "tracker_create_work_item",
+                {
+                    "kind": "task",
+                    "title": "Child task",
+                    "description": "Linked child",
+                    "parentRef": story["id"],
+                },
+            )
+            self.assertEqual(
+                call("tracker_get_work_item", {"ref": story["id"]})["id"], story["id"]
+            )
+            self.assertTrue(
+                (board / "Backlog" / "user-story-0001-visible-board.md").is_file()
+            )
+            self.assertTrue((board / "Backlog" / "task-0002-child-task.md").is_file())
+            self.assertEqual(story["id"], "STORY-0001")
+            self.assertEqual(task["id"], "TASK-0002")
+            header = (
+                board / "Backlog" / "user-story-0001-visible-board.md"
+            ).read_text()
+            self.assertIn("tracker_schema: 1", header)
+            self.assertNotIn("tracker_record:", header)
+            # Native Ready/Start through the packaged gateway, not a source-level
+            # shortcut. Only disposable test-record approvals are exercised.
+            import hashlib
+
+            revisions = {}
+            for kind, content in (
+                ("requirements", "REQ-1: implement the requirement"),
+                ("tech-spec", "Specification"),
+                ("implementation-plan", "Plan"),
+            ):
+                revision = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
+                call(
+                    "tracker_publish_artifact",
+                    {
+                        "ref": story["id"],
+                        "kind": kind,
+                        "title": kind,
+                        "content": content,
+                        "revision": revision,
+                    },
+                )
+                revisions[kind] = revision
+            ready = call(
+                "tracker_preview_story_ready",
+                {
+                    "ref": story["id"],
+                    "revisions": revisions,
+                    "files": [{"path": "lib/example.py", "action": "modify"}],
+                    "coverage": [{"requirement": "REQ-1", "task": task["id"]}],
+                },
+            )
+            approved = {
+                "snapshot": ready["snapshot"],
+                "approvalDigest": ready["approvalDigest"],
+            }
+            self.assertEqual(
+                call("tracker_commit_story_ready", approved),
+                call("tracker_commit_story_ready", approved),
+            )
+            self.assertTrue(
+                (board / "Ready" / "user-story-0001-visible-board.md").is_file()
+            )
+            subprocess.run(["git", "init", "-q", str(target)], check=True)
+            branch = "user-story/STORY-0001-visible-board"
+            subprocess.run(
+                ["git", "-C", str(target), "checkout", "-qb", branch], check=True
+            )
+            start = call(
+                "tracker_preview_story_start",
+                {"ref": story["id"], "readyRevision": ready["approvalDigest"]},
+            )
+            start_args = {
+                "plan": start["plan"],
+                "approvalDigest": start["approvalDigest"],
+            }
+            self.assertEqual(
+                call("tracker_commit_story_start", start_args),
+                call("tracker_commit_story_start", start_args),
+            )
+            self.assertTrue(
+                (board / "Active" / "user-story-0001-visible-board.md").is_file()
+            )
+            self.assertEqual(
+                call("tracker_get_work_item", {"ref": story["id"]})["state"],
+                "in_progress",
+            )
+            self.assertFalse((target / ".local-tracker").exists())
