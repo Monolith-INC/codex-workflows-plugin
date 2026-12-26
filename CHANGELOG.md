@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.10
+
+- Initialize the native board installer with the same runtime import root as the gateway. Exercise native guarded activation, failure and lost-ack recovery against the actual owner boundary.
+
 ## 0.5.35-dev.9
 
 - Resolve the original Story alias only through a verified native migration receipt and return its canonical continuation reference.

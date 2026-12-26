@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
+
+# Native provider modules use the same runtime import root as run_gateway.py.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.integrations.active_migration import MIGRATION_KIND, recover
 from scripts.integrations.adapters import tracker_adapter
