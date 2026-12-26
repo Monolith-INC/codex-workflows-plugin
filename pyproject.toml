@@ -1,6 +1,6 @@
 [tool.ruff]
 target-version = "py310"
-extend-exclude = ["AI_Codex", "APLICATUDO_MONOREPO"]
+extend-exclude = ["AI_Codex", "APLICATUDO_MONOREPO", "scripts/vendor"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B", "SIM", "DTZ"]
