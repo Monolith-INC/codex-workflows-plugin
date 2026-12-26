@@ -158,6 +158,48 @@ class HostMcpTest(unittest.TestCase):
                 self._cli(project, "codex", operation, GATEWAY, success=False)
                 self.assertEqual(_tree(project), before)
 
+    def test_native_registration_upgrade_preserves_approval_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = mcp.CONFIG_PATHS["codex"]
+            self._cli(project, "codex", "install", GATEWAY, ORCHESTRATOR)
+            original = (project / path).read_text()
+            _put(
+                project,
+                path,
+                original
+                + "\n[mcp_servers.workflow-integrations.tools.tracker_get_work_item]\n"
+                'approval_mode = "approve"\n',
+            )
+            runtime = project / ".upf-tools" / "native-codex-workflows" / "new"
+            install_from_source(ROOT, runtime)
+            self._cli(
+                project,
+                "codex",
+                "upgrade",
+                GATEWAY,
+                ORCHESTRATOR,
+                extra=("--runtime-dir", str(runtime)),
+            )
+            servers = _servers(project, "codex")
+            self.assertEqual(
+                servers[GATEWAY]["tools"],
+                {"tracker_get_work_item": {"approval_mode": "approve"}},
+            )
+            self.assertEqual(
+                servers[ORCHESTRATOR], owned_mcp_servers(runtime, project)[ORCHESTRATOR]
+            )
+            before = _tree(project)
+            self._cli(
+                project,
+                "codex",
+                "upgrade",
+                GATEWAY,
+                ORCHESTRATOR,
+                extra=("--runtime-dir", str(runtime)),
+            )
+            self.assertEqual(_tree(project), before)
+
     def test_codex_approval_metadata_does_not_hide_registration_drift(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory)

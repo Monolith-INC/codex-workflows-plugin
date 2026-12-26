@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.7
+
+- Select and upgrade the native local board through CWP, with an explicit migration-bound switch for an active Story. Preserve independent configuration and retire only the old tracker transport. Upgrade exactly owned host MCP registrations without losing Codex tool approval metadata.
+
 ## 0.5.35-dev.6
 
 - Add an explicit native Markdown migration preview and digest-approved atomic handover for a single previously started standalone local Story with pending Tasks and a verified completed Breakdown. Preserve original Ready/Start receipts as historical evidence, revalidate their mapped scope with native checkpoint policies, and support exact replay without issuing a new Start.

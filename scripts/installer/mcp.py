@@ -27,7 +27,7 @@ CONFIG_PATHS = {
     "codex": Path(".codex/config.toml"),
     "cursor": Path(".cursor/mcp.json"),
 }
-OPERATIONS = ("install", "adopt", "verify", "repair", "uninstall")
+OPERATIONS = ("install", "adopt", "verify", "repair", "upgrade", "uninstall")
 ABSENT = object()
 
 
@@ -106,6 +106,17 @@ def _plan_registration(
         case _, None, _:
             return Conflict(
                 f"{name} is unmanaged. Install an absent entry or adopt an exact match."
+            )
+        case "upgrade", _, actual if (
+            actual == recorded_config or actual == requested.config
+        ):
+            return requested
+        case "upgrade", _, actual if host == "codex" and (
+            _codex_approval_metadata_matches(actual, recorded_config)
+            or _codex_approval_metadata_matches(actual, requested.config)
+        ):
+            return Registration(
+                requested.runtime, {**requested.config, "tools": actual["tools"]}
             )
         case "install" | "adopt", runtime, _ if runtime != requested.runtime:
             return Conflict(
@@ -475,8 +486,12 @@ def main() -> int:
     args = parser.parse_args()
     if len(args.host) != 1:
         parser.error("Select exactly one host.")
-    if args.runtime_dir is not None and args.operation not in ("install", "adopt"):
-        parser.error("--runtime-dir applies only to install and adopt.")
+    if args.runtime_dir is not None and args.operation not in (
+        "install",
+        "adopt",
+        "upgrade",
+    ):
+        parser.error("--runtime-dir applies only to install, adopt and upgrade.")
     try:
         project = args.dest.expanduser().resolve()
         runtime = (

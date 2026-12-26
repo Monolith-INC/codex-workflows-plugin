@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from scripts.installer.bootstrap import DEFAULT_MARKDOWN_LANES
+from scripts.installer.native_board import select
 from scripts.integrations.active_migration import MIGRATION_KIND, apply, preview
 from scripts.integrations.contracts import IntegrationError
 from scripts.integrations.discovery import mapping_presets
@@ -53,6 +55,7 @@ class ActiveMigrationTest(unittest.TestCase):
                 "root": "Tickets",
                 "storageFormat": "markdown",
                 "toolkitExecutable": TOOLKIT,
+                "lanes": DEFAULT_MARKDOWN_LANES,
             }
         )
         self.configure(".source-board", "json")
@@ -205,7 +208,31 @@ class ActiveMigrationTest(unittest.TestCase):
             self.target.publish_artifact(
                 migrated["id"], MIGRATION_KIND, "forged", "fake", "1"
             )
-        self.configure("Tickets", "markdown")
+        current = self.root / ".codex-workflows/integrations.json"
+        source_config = current.read_bytes()
+        with self.assertRaises(IntegrationError):
+            select(self.root, PROVIDER.parents[2], TOOLKIT, apply=True)
+        self.assertEqual(current.read_bytes(), source_config)
+        selection = select(
+            self.root,
+            PROVIDER.parents[2],
+            TOOLKIT,
+            apply=False,
+            migration=initial["approvalDigest"],
+        )
+        self.assertEqual(selection["state"], "migration-ready")
+        self.assertEqual(current.read_bytes(), source_config)
+        selected = select(
+            self.root,
+            PROVIDER.parents[2],
+            TOOLKIT,
+            apply=True,
+            migration=initial["approvalDigest"],
+        )
+        self.assertEqual(selected["story"]["id"], migrated["id"])
+        self.assertNotIn(
+            "checkpointConnection", json.loads(current.read_text())["tracker"]
+        )
         verified = self.call(
             "tracker_recover_story_start",
             {
