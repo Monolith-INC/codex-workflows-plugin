@@ -160,12 +160,19 @@ class MarkdownGatewayTests(unittest.TestCase):
                 },
                 project_root=root,
             )
-            from policy.story_readiness import artifact_content
-
-            from scripts.integrations.adapters import _artifact
-
+            # Gateway already serialized the ArtifactRef: inspect its native
+            # wire shape without wrapping provider data a second time.
             self.assertEqual(
-                artifact_content(_artifact(created_artifact)), "Exact source"
+                created_artifact["provider_data"]["provider_data"]["content"],
+                "Exact source",
+            )
+            listed = handle_call(
+                "tracker_list_artifacts",
+                {"ref": key, "kind": "draft-spec"},
+                project_root=root,
+            )
+            self.assertEqual(
+                listed[0]["provider_data"]["provider_data"]["content"], "Exact source"
             )
             task = handle_call(
                 "tracker_create_work_item",
