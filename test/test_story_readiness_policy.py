@@ -189,3 +189,74 @@ class StoryReadinessCoverageTests(unittest.TestCase):
         self.assertFalse(check("REQ-1: First", (task,), (("REQ-1", "foreign"),)))
         self.assertFalse(check("REQ-1: First", (task, task), (("REQ-1", "T-1"),)))
         self.assertFalse(check("REQ-1: First", (), (("REQ-1", "T-1"),)))
+
+    def test_explicit_operational_roles_are_not_product_coverage(self):
+        from dataclasses import replace
+
+        delivery = WorkItem(
+            "T-1",
+            "T-1",
+            "Task",
+            WorkItemKind.TASK,
+            LogicalState.BACKLOG,
+            parent_id="S-1",
+        )
+
+        def operational(id, role, state=LogicalState.BACKLOG):
+            return replace(
+                delivery,
+                id=id,
+                title="Localized or renamed",
+                description=f"---\nwork_item_type: Task\ntask_role: {role}\n---\nActual workflow work.",
+                state=state,
+            )
+
+        staging = operational("T-2", "staging")
+        review = operational("T-3", "review")
+        breakdown = operational("T-4", "breakdown", LogicalState.DONE)
+        links = (("REQ-1", "T-1"),)
+        children = (delivery, staging, review, breakdown)
+
+        def check(rows, edges=links):
+            return coverage_decision("S-1", "REQ-1: First", rows, edges).allowed
+
+        self.assertTrue(check(children))
+        self.assertFalse(check(children, (*links, ("REQ-1", "T-4"))))
+        self.assertFalse(
+            check((*children, replace(delivery, id="T-5", title="Staging")))
+        )
+        self.assertFalse(
+            check(
+                (delivery, replace(staging, description="Staging"), review, breakdown)
+            )
+        )
+        self.assertFalse(
+            check((delivery, operational("T-2", "unknown"), review, breakdown))
+        )
+        self.assertFalse(
+            check(
+                (
+                    delivery,
+                    replace(
+                        staging,
+                        description="---\ntask_role: staging\ntask_role: delivery\n---",
+                    ),
+                    review,
+                    breakdown,
+                )
+            )
+        )
+        self.assertFalse(
+            check(
+                (
+                    delivery,
+                    staging,
+                    review,
+                    replace(breakdown, state=LogicalState.BACKLOG),
+                )
+            )
+        )
+        self.assertFalse(
+            check((delivery, replace(staging, parent_id="OTHER"), review, breakdown))
+        )
+        self.assertFalse(check((staging, review, breakdown), (("REQ-1", "T-2"),)))

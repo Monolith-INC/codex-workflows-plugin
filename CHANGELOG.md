@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.35-dev.2
+
+- Require exact product requirement coverage by delivery Tasks; recognize explicit native operational Task roles without fabricating requirement links.
+- Preserve exact Story child identity checks and require Breakdown to be Done.
+
 ## 0.5.35-dev.1
 
 - Preserve Codex per-tool approval settings when verifying or repeating install for an already-owned registration. Continue rejecting changed launcher definitions and unknown settings.
