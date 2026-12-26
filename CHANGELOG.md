@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.3
+
+- Accept canonical local tracker UUID keys throughout native branch resolution and ticket-flow, preserving existing numeric and prefixed keys.
+
 ## 0.5.35-dev.2
 
 - Require exact product requirement coverage by delivery Tasks; recognize explicit native operational Task roles without fabricating requirement links.

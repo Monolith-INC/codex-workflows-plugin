@@ -18,6 +18,18 @@ class BranchConventionTests(unittest.TestCase):
             with self.subTest(template=template):
                 self.assertEqual(branch_key(template, name), "WORK-1")
 
+    def test_local_uuid_key_keeps_every_segment(self):
+        for key in (
+            "b36e4594-a951-4563-9cab-75d54c63e046",
+            "0a3e8594-a951-4563-9cab-75d54c63e0ab",
+        ):
+            self.assertEqual(
+                branch_key(
+                    "{category}/{key}-{slug}", f"user-story/{key}-weekly-repeats"
+                ),
+                key,
+            )
+
     def test_pr_title_template_enforces_selected_convention(self):
         template = "[{key}] {title}"
         self.assertTrue(valid_title_template(template))
