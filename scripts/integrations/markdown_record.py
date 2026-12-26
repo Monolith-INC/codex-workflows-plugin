@@ -52,6 +52,7 @@ _FIELDS = {
     "source_copy_pending": "source_copy_pending",
     "sync": "sync",
     "import_identity": "import_identity",
+    "migration_source": "migration_source",
     "import_fingerprint": "import_fingerprint",
     "import_createdAt": "import_created_at",
     "import_updatedAt": "import_updated_at",
@@ -143,6 +144,14 @@ def _validated(record: dict[str, Any]):
         raise _invalid(
             "Invalid or unmapped tracker metadata; reconcile it before writing."
         )
+    migration = record.get("migration_source")
+    if migration is not None and (
+        not isinstance(migration, dict)
+        or set(migration) != {"id", "scope", "revision"}
+        or not all(isinstance(migration[k], str) and migration[k] for k in migration)
+        or not re.fullmatch(r"sha256:[a-f0-9]{64}", migration["revision"])
+    ):
+        raise _invalid("Invalid migration source identity.")
     return number.group(2)
 
 

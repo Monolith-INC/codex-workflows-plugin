@@ -268,6 +268,11 @@ def resume_story(
             "authorization": "implementation-start-required",
         }
     if story.state == LogicalState.IN_PROGRESS:
+        from .active_migration import recover
+
+        migrated = recover(adapter, config, ref) if not start else None
+        if migrated is not None:
+            return assess_story_progress(adapter, ref, head)
         if not start and activation_precedes_start(story, artifacts, kinds):
             if not ready:
                 return published

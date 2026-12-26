@@ -949,7 +949,17 @@ def recover_story_start(
     adapter: Any, config: Any, ref: str, ready_revision: str, branch: str
 ) -> dict[str, Any]:
     """Recover only a confirmed Start receipt for the same Story and branch."""
-    plan = _recovery_plan(adapter, config, ref, ready_revision, branch)
+    try:
+        plan = _recovery_plan(adapter, config, ref, ready_revision, branch)
+    except IntegrationError as error:
+        if error.code != "start_unconfirmed":
+            raise
+        from .active_migration import recover
+
+        migrated = recover(adapter, config, ref, ready_revision, branch)
+        if migrated is not None:
+            return migrated
+        raise
     if not _start_confirmed(adapter, config, plan):
         raise IntegrationError(
             "start_unconfirmed", "The matching Start receipt could not be verified."

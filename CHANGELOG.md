@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.6
+
+- Add an explicit native Markdown migration preview and digest-approved atomic handover for a single previously started standalone local Story with pending Tasks and a verified completed Breakdown. Preserve original Ready/Start receipts as historical evidence, revalidate their mapped scope with native checkpoint policies, and support exact replay without issuing a new Start.
+
 ## 0.5.35-dev.5
 
 - Default new local installer setups to a visible Markdown board; preserve existing tracker choices.

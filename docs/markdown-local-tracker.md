@@ -35,6 +35,18 @@ A remote source must be configured by trusted project configuration: `tracker.im
 
 Pass `--import-manifest PATH` to the local tracker launcher to preview. Review the returned `approval_digest`, then apply the same manifest with `--import-apply-digest DIGEST`. Repeat `--import-merge SELECTION` with a selected file path or tracker ID for merge selections; the same selections must be used for preview and apply. Keep the source files and manifest unchanged between those steps.
 
+## Migrate a previously started local Story
+
+Ordinary import is not workflow recovery. It intentionally does not trust a source Done claim or carry authorization to a different provider scope.
+
+For one already-started standalone local Story with pending Tasks and a verified completed Breakdown, the native owner supports a bounded migration. Keep the selected source provider configured, the original branch checked out and the working tree clean. The target must be a separate, existing visible Markdown board root with no managed records. Existing unmanaged drafts are preserved.
+
+Run the native local tracker launcher using the target Markdown configuration with `--migrate-active-story OLD_ID`. The preview verifies the historical Start through the current native CWP gateway, records the original receipt payloads and source file hashes, allocates native IDs, preserves exact descriptions and linked artifacts, and returns an `approvalDigest`. Review the mapping, branch, file digests and states. Add `--migration-apply-digest DIGEST` only after approving the unchanged preview. The existing native board lock and journal commit the planned files and a scoped migration receipt. Retry the same digest after a lost response. A changed source or target requires a new preview.
+
+The migration receipt is not a new Ready or Start. The original checkpoint bytes remain historical. Verified source Breakdown completion is recorded with its actual native Start evidence; no unverified delivery Task is marked Done. The native recovery path rechecks the target scope, identities, exact artifact bytes, original branch, approved inventory and requirement coverage before resuming the active Story.
+
+The migration does not change the configured provider, Git association registry or original files. Verify the returned target records before switching the project to the new native tracker, reconcile any scoped branch association to the canonical new ID, and retire the old writer. Use the canonical new Story ID for `tracker_resume_story`. Unsupported additional active or completed Tasks, child artifacts, parent hierarchy, prior activation/delivery history or conflicting records block rather than silently discard evidence. The source remains historical, not a second selected writer.
+
 ## Linked synchronization
 
 Configure a remote source in `tracker.importSources` with its explicit `scope` and provider adapter. Scope is part of a source identity: provider, scope, and stable source ID must all match. Run the local tracker launcher with the same board options used above, plus `--sync-ref STORY-0001 --sync-scope stable-scope`. Existing imports require `--sync-confirm-baseline` after reviewing the local document and source; confirmation records both baselines without replacing either. The `Linked description` section is the editable local value synchronized with the source. Resolve a reported field conflict with `--sync-resolve description=local` or `description=source` (also supported for `title` and `state`).

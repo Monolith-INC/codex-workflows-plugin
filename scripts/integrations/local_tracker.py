@@ -1142,7 +1142,9 @@ class LocalTrackerStore:
             DEFAULT_CHECKPOINT_KINDS["start"],
             DEFAULT_CHECKPOINT_KINDS["delivery"],
         }
-        if kind in reserved:
+        from .active_migration import RESERVED_KINDS
+
+        if kind in reserved or kind in RESERVED_KINDS:
             raise IntegrationError(
                 "guarded_checkpoint_required",
                 "Ready, Start and Delivery receipts require a guarded checkpoint.",
@@ -1342,6 +1344,14 @@ class LocalTrackerStore:
             for path, record in self._records()
             if normalized in {str(record.get("id")), str(record.get("key"))}
         ]
+        aliases = [
+            (path, record)
+            for path, record in self._records()
+            if isinstance(record.get("migration_source"), dict)
+            and record["migration_source"].get("id") == normalized
+            and (path, record) not in matches
+        ]
+        matches += aliases
         if not matches and normalized.isdecimal():
             matches = [
                 (path, record)
