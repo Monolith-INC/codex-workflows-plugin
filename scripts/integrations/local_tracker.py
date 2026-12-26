@@ -133,8 +133,14 @@ LOCAL_TRACKER_TOOLS = [
             "properties": {
                 "ref": {"type": "string"},
                 "state": {"type": "string"},
-                "expectedState": {"type": "string"},
-                "expectedTask": {"type": "object"},
+                "expectedState": {
+                    "type": "string",
+                    "description": "For guarded local Task Done: in_progress for normal work, or backlog for exact reconciliation. Native Definition of Done still applies.",
+                },
+                "expectedTask": {
+                    "type": "object",
+                    "description": "Exact parent, title and description; required for backlog reconciliation and optional for an in_progress Task.",
+                },
             },
         },
     },
@@ -1064,15 +1070,17 @@ class LocalTrackerStore:
             if not (
                 target_state == LogicalState.DONE
                 and record["kind"] == WorkItemKind.TASK.value
-                and expected_state == "backlog"
-                and isinstance(expected_task, dict)
-                and expected_task
-                == {
-                    "parent": record["parentId"],
-                    "title": record["title"],
-                    "description": record["description"],
-                }
-                and record["state"] in ("backlog", "done")
+                and expected_state in ("backlog", "in_progress")
+                and (
+                    (expected_state == "in_progress" and expected_task is None)
+                    or expected_task
+                    == {
+                        "parent": record["parentId"],
+                        "title": record["title"],
+                        "description": record["description"],
+                    }
+                )
+                and record["state"] in (expected_state, "done")
             ):
                 raise IntegrationError(
                     "checkpoint_changed",

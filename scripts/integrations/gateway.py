@@ -338,8 +338,14 @@ TOOLS = [
             "properties": {
                 "ref": {"type": "string"},
                 "state": {"type": "string"},
-                "expectedState": {"type": "string"},
-                "expectedTask": {"type": "object"},
+                "expectedState": {
+                    "type": "string",
+                    "description": "For guarded local Task Done: in_progress for normal work, or backlog for exact reconciliation. Native Definition of Done still applies.",
+                },
+                "expectedTask": {
+                    "type": "object",
+                    "description": "Exact parent, title and description; required for backlog reconciliation and optional for an in_progress Task.",
+                },
             },
         },
     },

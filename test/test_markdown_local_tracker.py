@@ -227,6 +227,82 @@ class MarkdownGatewayTests(unittest.TestCase):
                 ],
                 "done",
             )
+            active = handle_call(
+                "tracker_create_work_item",
+                {
+                    "kind": "task",
+                    "title": "Staging",
+                    "description": "Verify native environment",
+                    "parentRef": key,
+                },
+                project_root=root,
+            )
+            active_guard = {
+                "ref": active["id"],
+                "state": "done",
+                "expectedState": "in_progress",
+            }
+            with self.assertRaises(IntegrationError) as denied:
+                handle_call(
+                    "tracker_transition_work_item", active_guard, project_root=root
+                )
+            self.assertEqual(denied.exception.code, "checkpoint_changed")
+            # Seed an active native Task in this isolated gateway fixture.
+            # Story Ready/Start and activation have separate qualified tests.
+            store = LocalTrackerStore(
+                {
+                    "projectRoot": str(root),
+                    "storageFormat": "markdown",
+                    "toolkitExecutable": TOOLKIT,
+                }
+            )
+            store.transition_work_item(active["id"], "in_progress")
+            self.assertEqual(
+                handle_call(
+                    "tracker_get_work_item", {"ref": active["id"]}, project_root=root
+                )["state"],
+                "in_progress",
+            )
+            # A correct state guard never substitutes for the native DoD.
+            with self.assertRaises(IntegrationError) as denied:
+                handle_call(
+                    "tracker_transition_work_item", active_guard, project_root=root
+                )
+            self.assertEqual(denied.exception.code, "completion_pending")
+            active_path = next(root.rglob("task-0003-*.md"))
+            active_path.write_text(
+                active_path.read_text().replace(
+                    "## Definition of Done\n\n- [ ] @TODO",
+                    "## Definition of Done\n\n- [x] Native smoke test passed",
+                )
+            )
+            with self.assertRaises(IntegrationError) as denied:
+                handle_call(
+                    "tracker_transition_work_item",
+                    {
+                        **active_guard,
+                        "expectedTask": {
+                            "parent": key,
+                            "title": "Stale",
+                            "description": active["description"],
+                        },
+                    },
+                    project_root=root,
+                )
+            self.assertEqual(denied.exception.code, "checkpoint_changed")
+            self.assertEqual(
+                handle_call(
+                    "tracker_transition_work_item", active_guard, project_root=root
+                )["state"],
+                "done",
+            )
+            # Exact replay returns the confirmed result, not a second transition.
+            self.assertEqual(
+                handle_call(
+                    "tracker_transition_work_item", active_guard, project_root=root
+                )["state"],
+                "done",
+            )
             with self.assertRaises(IntegrationError):
                 handle_call(
                     "tracker_transition_work_item",

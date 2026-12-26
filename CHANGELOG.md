@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.12
+
+- Support guarded completion of an active local Task while requiring its native Definition of Done; preserve exact Backlog reconciliation.
+
 ## 0.5.35-dev.11
 
 - Keep native activation scoped to the selected native local provider. Validate exact Task completion under the existing native board lock and Definition of Done policy. Return the stored content on first native artifact publication, as on readback.
