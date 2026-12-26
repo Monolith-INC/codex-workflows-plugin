@@ -130,7 +130,12 @@ LOCAL_TRACKER_TOOLS = [
         "inputSchema": {
             "type": "object",
             "required": ["ref", "state"],
-            "properties": {"ref": {"type": "string"}, "state": {"type": "string"}},
+            "properties": {
+                "ref": {"type": "string"},
+                "state": {"type": "string"},
+                "expectedState": {"type": "string"},
+                "expectedTask": {"type": "object"},
+            },
         },
     },
     {
@@ -222,9 +227,22 @@ class LocalTrackerAdapter(TrackerAdapter):
             self.mappings,
         )
 
-    def transition_work_item(self, ref: str, state: str) -> WorkItem:
+    def transition_work_item(
+        self, ref: str, state: str, *, expected_state=None, expected_task=None
+    ) -> WorkItem:
         return _work_item(
-            self._call("transition_work_item", {"ref": ref, "state": state}),
+            self._call(
+                "transition_work_item",
+                {
+                    "ref": ref,
+                    "state": state,
+                    **(
+                        {"expectedState": expected_state, "expectedTask": expected_task}
+                        if expected_state is not None or expected_task is not None
+                        else {}
+                    ),
+                },
+            ),
             self.mappings,
         )
 
@@ -1032,7 +1050,9 @@ class LocalTrackerStore:
         return self._work_item(updated)
 
     @_locked_mutation
-    def transition_work_item(self, ref: str, state: str) -> WorkItem:
+    def transition_work_item(
+        self, ref: str, state: str, *, expected_state=None, expected_task=None
+    ) -> WorkItem:
         try:
             target_state = LogicalState(state)
         except ValueError as exc:
@@ -1040,6 +1060,26 @@ class LocalTrackerStore:
                 "invalid_state", f"Unsupported logical state: {state}"
             ) from exc
         path, record = self._find_record(ref)
+        if expected_state is not None or expected_task is not None:
+            if not (
+                target_state == LogicalState.DONE
+                and record["kind"] == WorkItemKind.TASK.value
+                and expected_state == "backlog"
+                and isinstance(expected_task, dict)
+                and expected_task
+                == {
+                    "parent": record["parentId"],
+                    "title": record["title"],
+                    "description": record["description"],
+                }
+                and record["state"] in ("backlog", "done")
+            ):
+                raise IntegrationError(
+                    "checkpoint_changed",
+                    "The approved Task or its expected state changed.",
+                )
+            if record["state"] == "done":
+                return self._work_item(record)
         if (
             record["kind"] == WorkItemKind.USER_STORY.value
             and target_state == LogicalState.READY
@@ -1193,6 +1233,7 @@ class LocalTrackerStore:
             kind=kind,
             title=title,
             revision=revision,
+            content=content,
             outcome="created",
             attempts=1,
             identities=identities,

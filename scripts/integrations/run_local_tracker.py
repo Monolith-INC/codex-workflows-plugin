@@ -231,7 +231,12 @@ def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> An
         case "list_children":
             return store.list_children(args["ref"])
         case "transition_work_item":
-            return store.transition_work_item(args["ref"], args["state"])
+            return store.transition_work_item(
+                args["ref"],
+                args["state"],
+                expected_state=args.get("expectedState"),
+                expected_task=args.get("expectedTask"),
+            )
         case "publish_artifact":
             return store.publish_artifact(
                 args["ref"],

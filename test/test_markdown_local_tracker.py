@@ -149,6 +149,77 @@ class MarkdownGatewayTests(unittest.TestCase):
                     "tracker_search_work_items", {"query": "Managed"}, project_root=root
                 )["items"]
             )
+            created_artifact = handle_call(
+                "tracker_publish_artifact",
+                {
+                    "ref": key,
+                    "kind": "draft-spec",
+                    "title": "Spec",
+                    "revision": "sha256:" + "a" * 64,
+                    "content": "Exact source",
+                },
+                project_root=root,
+            )
+            from policy.story_readiness import artifact_content
+
+            from scripts.integrations.adapters import _artifact
+
+            self.assertEqual(
+                artifact_content(_artifact(created_artifact)), "Exact source"
+            )
+            task = handle_call(
+                "tracker_create_work_item",
+                {
+                    "kind": "task",
+                    "title": "Breakdown",
+                    "description": "Verified work",
+                    "parentRef": key,
+                },
+                project_root=root,
+            )
+            guard = {
+                "ref": task["id"],
+                "state": "done",
+                "expectedState": "backlog",
+                "expectedTask": {
+                    "parent": key,
+                    "title": task["title"],
+                    "description": task["description"],
+                },
+            }
+            with self.assertRaises(IntegrationError):
+                handle_call("tracker_transition_work_item", guard, project_root=root)
+            task_path = next(root.rglob("task-0002-*.md"))
+            task_path.write_text(
+                task_path.read_text().replace(
+                    "## Definition of Done\n\n- [ ] @TODO",
+                    "## Definition of Done\n\n- [x] Reviewed task evidence",
+                )
+            )
+            with self.assertRaises(IntegrationError):
+                handle_call(
+                    "tracker_transition_work_item",
+                    {
+                        **guard,
+                        "expectedTask": {
+                            **guard["expectedTask"],
+                            "description": "stale",
+                        },
+                    },
+                    project_root=root,
+                )
+            self.assertEqual(
+                handle_call("tracker_transition_work_item", guard, project_root=root)[
+                    "state"
+                ],
+                "done",
+            )
+            self.assertEqual(
+                handle_call("tracker_transition_work_item", guard, project_root=root)[
+                    "state"
+                ],
+                "done",
+            )
             with self.assertRaises(IntegrationError):
                 handle_call(
                     "tracker_transition_work_item",

@@ -173,7 +173,10 @@ def apply_activation(
 
             guarded = config is not None and (
                 isinstance(tracker.config.get("checkpointConnection"), dict)
-                or bundled_local_connection(config)
+                or (
+                    tracker.config.get("adapter") == "local_tracker"
+                    and bundled_local_connection(config)
+                )
             )
             if step.state != ACTIVE or guarded and step.id == plan.items[0].id:
                 if guarded:

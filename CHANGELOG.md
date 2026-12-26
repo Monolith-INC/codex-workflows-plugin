@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.11
+
+- Keep native activation scoped to the selected native local provider. Validate exact Task completion under the existing native board lock and Definition of Done policy. Return the stored content on first native artifact publication, as on readback.
+
 ## 0.5.35-dev.10
 
 - Initialize the native board installer with the same runtime import root as the gateway. Exercise native guarded activation, failure and lost-ack recovery against the actual owner boundary.
