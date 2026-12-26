@@ -169,8 +169,11 @@ def apply_activation(
                 raise IntegrationError(
                     "activation_plan_changed", f"{step.key} changed before activation."
                 )
-            guarded = config is not None and isinstance(
-                tracker.config.get("checkpointConnection"), dict
+            from .story_ready import bundled_local_connection
+
+            guarded = config is not None and (
+                isinstance(tracker.config.get("checkpointConnection"), dict)
+                or bundled_local_connection(config)
             )
             if step.state != ACTIVE or guarded and step.id == plan.items[0].id:
                 if guarded:

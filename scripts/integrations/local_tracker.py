@@ -1135,6 +1135,8 @@ class LocalTrackerStore:
             else DEFAULT_CHECKPOINT_KINDS
         )
         reserved = {
+            configured["activation"],
+            DEFAULT_CHECKPOINT_KINDS["activation"],
             configured["ready"],
             configured["start"],
             configured["delivery"],

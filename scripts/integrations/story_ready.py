@@ -329,11 +329,11 @@ def _confirmed(
     return restored == snapshot
 
 
-def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
+def bundled_local_connection(config: Any) -> bool:
     connection = config.tracker.get("connection")
     args = connection.get("args") if isinstance(connection, dict) else None
     command = connection.get("command") if isinstance(connection, dict) else None
-    if not (
+    return bool(
         isinstance(command, str)
         and re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(command).name)
         and isinstance(args, list)
@@ -341,7 +341,11 @@ def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
         and isinstance(args[0], str)
         and Path(args[0]).resolve()
         == Path(__file__).with_name("run_local_tracker.py").resolve()
-    ):
+    )
+
+
+def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
+    if not bundled_local_connection(config):
         return False
     kinds = checkpoint_kinds(config)
     checkpoint = request.get("checkpoint")
@@ -350,8 +354,8 @@ def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
         request.get("operation") == "commit_checkpoint"
         and request.get("to") in ("ready", "in_progress")
         and isinstance(checkpoint, dict)
-        and checkpoint.get("kind") == kinds["ready"]
-        and request.get("activeKind") == kinds["ready"]
+        and checkpoint.get("kind") in (kinds["ready"], kinds["activation"])
+        and request.get("activeKind") == checkpoint.get("kind")
     ) or (
         request.get("operation") == "transition_work_item"
         and request.get("state") == "in_progress"

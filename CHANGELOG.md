@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35-dev.8
+
+- Persist native guarded activation with the existing compact grant and checkpoint journal when the selected local provider is CWP. Preserve the native Ready/Start sequence and reject generic activation-receipt publication.
+
 ## 0.5.35-dev.7
 
 - Select and upgrade the native local board through CWP, with an explicit migration-bound switch for an active Story. Preserve independent configuration and retire only the old tracker transport. Upgrade exactly owned host MCP registrations without losing Codex tool approval metadata.
