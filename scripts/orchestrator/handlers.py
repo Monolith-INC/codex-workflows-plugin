@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -72,7 +73,7 @@ def handle_write_spec(invocation: Invocation) -> HandlerResult:
         template = (
             f"# {spec_kind}\n\n<!-- Supply the provider artifact content here. -->\n"
         )
-    draft = str(arguments.get("draft_content", "")).strip()
+    draft = str(arguments.get("draft_content", ""))
     reflection, decision = _reflection(
         arguments,
         invocation,
@@ -82,6 +83,27 @@ def handle_write_spec(invocation: Invocation) -> HandlerResult:
         draft=draft,
         ground_truth=plan.source_hints,
     )
+    accepted = decision.mode == "completed" and bool(draft.strip())
+    revision = "sha256:" + hashlib.sha256(draft.encode("utf-8")).hexdigest()
+    title = next(
+        (line[2:].strip() for line in draft.splitlines() if line.startswith("# ")),
+        f"{spec_kind}: {ticket_id}",
+    )
+    publication = {
+        "tool": "tracker_publish_artifact",
+        "arguments": {
+            "ref": ticket_id,
+            "kind": spec_kind,
+            "title": title,
+            "content": draft,
+            "revision": revision,
+        },
+        "verify": {
+            "tool": "tracker_list_artifacts",
+            "arguments": {"ref": ticket_id, "kind": spec_kind},
+            "revision": revision,
+        },
+    }
     return HandlerResult(
         product={
             "ticket_id": ticket_id,
@@ -92,7 +114,12 @@ def handle_write_spec(invocation: Invocation) -> HandlerResult:
             "template": template,
             "source_hints": plan.source_hints,
             "critiques": "; ".join(decision.critiques),
-            "mode": decision.mode if draft else "instructions",
+            "mode": "publication_required" if accepted else decision.mode,
+            **(
+                {"publication_status": "pending", "next_action": publication}
+                if accepted
+                else {}
+            ),
             "instructions": instructions,
         },
         reflection=reflection.to_dict(),

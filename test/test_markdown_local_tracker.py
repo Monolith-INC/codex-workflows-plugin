@@ -22,6 +22,7 @@ from scripts.integrations.markdown_tracker import (
     shape,
     split_frontmatter,
 )
+from test.test_write_spec_handoff import PLAN, invoke
 
 TOOLKIT = os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")
 
@@ -173,6 +174,31 @@ class MarkdownGatewayTests(unittest.TestCase):
             )
             self.assertEqual(
                 listed[0]["provider_data"]["provider_data"]["content"], "Exact source"
+            )
+            plan_action = invoke(PLAN, ref=key)["output"]["next_action"]
+            verification = plan_action["verify"]
+            self.assertEqual(
+                handle_call(
+                    verification["tool"], verification["arguments"], project_root=root
+                ),
+                [],
+            )
+            published_plan = handle_call(
+                plan_action["tool"], plan_action["arguments"], project_root=root
+            )
+            self.assertEqual(published_plan["revision"], verification["revision"])
+            # An exact retry must not create a duplicate plan.
+            retry = handle_call(
+                plan_action["tool"], plan_action["arguments"], project_root=root
+            )
+            self.assertEqual(retry["id"], published_plan["id"])
+            verified = handle_call(
+                verification["tool"], verification["arguments"], project_root=root
+            )
+            self.assertEqual(len(verified), 1)
+            self.assertEqual(verified[0]["revision"], verification["revision"])
+            self.assertEqual(
+                verified[0]["provider_data"]["provider_data"]["content"], PLAN
             )
             task = handle_call(
                 "tracker_create_work_item",

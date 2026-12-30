@@ -32,7 +32,9 @@
       "spec_kind": { "type": "string" },
       "artifact_scope": { "type": "string" },
       "mode": { "type": "string" },
-      "critiques": { "type": "string" }
+      "critiques": { "type": "string" },
+      "publication_status": { "type": "string" },
+      "next_action": { "type": "object" }
     }
   },
   "tools": []

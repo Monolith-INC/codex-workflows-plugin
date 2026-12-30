@@ -10,6 +10,23 @@ is paused, report that this skill is unavailable until `/resume-tracker`.
 
 Use the work-item description, requirements, and implementation context supplied by the tracker adapter. Select logical artifact kinds (RFC, ADR, design doc, technical specification, implementation plan, bugfix specification, or API contract), draft them, and run the shared Actor-Critic critic.
 
-Pass prior critic history explicitly between attempts. The orchestrator keeps retry/reflection state in memory for the invocation; the accepted artifact is published through the tracker adapter with an idempotency revision. Local tracker persists that accepted artifact in its managed tracker records; no separate bypass file is required.
+Pass prior critic history explicitly between attempts. The orchestrator keeps
+retry/reflection state in memory for the invocation.
 
-The result identifies artifact scope, required and missing kinds, source hints, the template, critiques, and the next action.
+## Publish and verify
+
+1. When the critic returns `mode: publication_required`, review has succeeded
+   but the skill is not complete. Execute the returned `next_action.tool`
+   (`tracker_publish_artifact`) with its exact arguments, including content
+   and idempotency revision. Do not edit the accepted content or invent a revision.
+2. Execute the returned `next_action.verify.tool` (`tracker_list_artifacts`) with
+   its exact arguments. Confirm the same artifact kind, title, revision and
+   content for the same work item. The local tracker persists the accepted
+   artifact in its managed records; do not create a bypass file.
+3. Return the verified artifact reference and revision only after read-back
+   matches. On a failed or uncertain publication, read back first; if absent,
+   resolve the failure and retry the same publication. Do not redraft, create a
+   second artifact, or advance the workflow while publication is unverified.
+
+An orchestrator invocation reporting `status: completed` is not a publication
+receipt. A critic rejection or template-only response must not publish anything.
