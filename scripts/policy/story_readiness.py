@@ -23,6 +23,53 @@ DEFAULT_CHECKPOINT_KINDS = {
 }
 
 
+REQUIRED_SPEC_KINDS = ("requirements", "implementation-plan", "tech-spec")
+
+
+def plan_section(content: str, heading: str) -> str:
+    match = re.search(
+        rf"(?ms)^## {re.escape(heading)}[ \t]*\r?\n(.*?)(?=^## |\Z)", content
+    )
+    return match[1] if match else ""
+
+
+def plan_file_inventory(content: str) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (path.strip(), action)
+        for action, path in re.findall(
+            r"(?m)^- (create|modify|delete): ([^\r\n]+)$",
+            plan_section(content, "File Inventory"),
+        )
+    )
+
+
+def plan_requirement_coverage(content: str) -> tuple[tuple[str, str], ...]:
+    """Read exact native requirement/Task references, never infer from prose."""
+    return tuple(
+        (requirement, task)
+        for requirement, task in re.findall(
+            r"(?m)^- ([A-Z][A-Z0-9-]+-[0-9]+): ([^\s]+)[ \t]*$",
+            plan_section(content, "Requirement Coverage"),
+        )
+    )
+
+
+def plan_input_revisions(content: str) -> dict[str, str]:
+    entries = re.findall(
+        r"(?m)^- (requirements|tech-spec): (sha256:[a-f0-9]{64})[ \t]*$",
+        plan_section(content, "Planning Inputs"),
+    )
+    return dict(entries) if len(entries) == len({kind for kind, _ in entries}) else {}
+
+
+def requirement_ids(content: str) -> tuple[str, ...]:
+    return tuple(
+        match.group(1)
+        for line in content.splitlines()
+        if (match := _REQUIREMENT.match(line))
+    )
+
+
 def inventory_decision(files: Sequence[tuple[str, str]]) -> PolicyDecision:
     """Require a nonempty, unique, confined file inventory."""
     paths = tuple(path for path, _ in files)
@@ -61,7 +108,7 @@ def required_artifacts_decision(
     artifacts: Sequence[ArtifactRef], revisions: dict[str, str]
 ) -> PolicyDecision:
     """Validate the exact three named specifications and their content digests."""
-    kinds = ("requirements", "implementation-plan", "tech-spec")
+    kinds = REQUIRED_SPEC_KINDS
     matches = tuple(
         tuple(
             a for a in artifacts if a.kind == kind and a.revision == revisions.get(kind)
@@ -120,11 +167,7 @@ def coverage_decision(
     coverage: Sequence[tuple[str, str]],
 ) -> PolicyDecision:
     """Require all requirements and delivery Tasks; keep operational Tasks visible."""
-    ids = tuple(
-        match.group(1)
-        for line in requirements.splitlines()
-        if (match := _REQUIREMENT.match(line))
-    )
+    ids = requirement_ids(requirements)
     tasks = tuple(child.id for child in children)
     roles = tuple((child, task_role(child)) for child in children)
     delivery_tasks = tuple(child.id for child, role in roles if role == "delivery")

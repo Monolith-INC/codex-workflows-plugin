@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.36
+
+- Publish an approved work-item batch through the native tracker with exact read-back and replay protection.
+- Require exact requirements, technical specification, implementation plan, file inventory and delivery Task coverage before Story Ready. Preserve artifact revision order and recover the completed Breakdown Task.
+- Complete native write-spec publication and active Story execution handoffs. Require completed delivery and staging Tasks before local verification, then select native preflight review without requiring a PR.
+
 ## 0.5.35
 
 - Promote the qualified native Markdown tracker, exact Story migration, durable checkpoint handling, artifact publication, and guarded active Task completion from dev.1–dev.12.

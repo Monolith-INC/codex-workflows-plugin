@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from artifact_reflection import ArtifactContext, CriticProfile
+from policy.story_readiness import inventory_decision, plan_file_inventory
 
 SPEC_REQUIRED_HEADINGS: dict[str, tuple[str, ...]] = {
     "rfc": ("Summary", "Motivation", "Proposal", "Alternatives", "Open Questions"),
@@ -10,7 +11,7 @@ SPEC_REQUIRED_HEADINGS: dict[str, tuple[str, ...]] = {
     "design-doc": ("Context", "Goals", "Non-Goals", "Proposed Design"),
     "tech-spec": ("Overview", "Data Model", "API", "Implementation Plan"),
     "srs": ("Introduction", "Functional Requirements", "Non-Functional Requirements"),
-    "implementation-plan": ("Scope", "Milestones", "Validation"),
+    "implementation-plan": ("Scope", "Milestones", "File Inventory", "Validation"),
     "bugfix-spec": ("Problem Statement", "Root Cause", "Fix Strategy", "Verification"),
     "api-contract": ("Endpoints", "Schemas", "Error Handling"),
 }
@@ -43,6 +44,19 @@ def _spec_rollback_check(text: str, context: ArtifactContext) -> list[str]:
     return []
 
 
+def _spec_inventory_check(text: str, context: ArtifactContext) -> list[str]:
+    if context.artifact_kind != "implementation-plan":
+        return []
+    decision = inventory_decision(plan_file_inventory(text))
+    return (
+        [
+            "File Inventory must list unique project-relative paths as '- modify: path' (or create/delete)."
+        ]
+        if decision.is_denied()
+        else []
+    )
+
+
 def spec_profile(spec_kind: str) -> CriticProfile:
     return CriticProfile(
         skill_name="write-spec",
@@ -52,5 +66,6 @@ def spec_profile(spec_kind: str) -> CriticProfile:
             _spec_normative_check,
             _spec_non_goals_check,
             _spec_rollback_check,
+            _spec_inventory_check,
         ),
     )

@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from policy.parent_completion import current_evidence_record, parent_completion_decision
-from policy.story_readiness import activation_precedes_start, artifact_content
+from policy.story_readiness import (
+    activation_precedes_start,
+    artifact_content,
+    task_role,
+)
 
 from ..ticket_flow import scoped_branch_item
 from .contracts import IntegrationError, LogicalState, WorkItemKind
@@ -184,6 +188,21 @@ def assess_story_progress(adapter: Any, ref: str, head: str | None) -> dict[str,
             "id": ref,
         }
     verified, result = verification
+    # A passing receipt is not evidence that remaining delivery/staging work
+    # finished. Review itself can still be pending at this boundary.
+    children = read_tracker_children(adapter, story)
+    pending = tuple(
+        child.id
+        for child in children
+        if task_role(child) != "review"
+        and child.state not in (LogicalState.DONE, LogicalState.CANCELED)
+    )
+    if pending:
+        raise IntegrationError(
+            "verification_incomplete",
+            "Complete or reconcile the unfinished Story Tasks before review: "
+            + ", ".join(sorted(pending)),
+        )
     if not head or not _SHA.fullmatch(head) or result.get("revision") != head:
         raise IntegrationError(
             "verification_stale",
@@ -195,10 +214,12 @@ def assess_story_progress(adapter: Any, ref: str, head: str | None) -> dict[str,
         or review[1].get("revision") != head
         or review[1].get("verification") != verified.revision
     ):
+        # No PR identity or remote diff has been verified by this local
+        # progress query. Postflight is an explicit native PR review.
         return {
             "kind": "story-progress",
             "step": "implementation-verified",
-            "next": "review-story-postflight",
+            "next": "review-story-preflight",
             "id": ref,
             "evidence": verified.revision,
         }

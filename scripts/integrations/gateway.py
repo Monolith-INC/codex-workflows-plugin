@@ -12,6 +12,27 @@ from .contracts import IntegrationError, LogicalState
 
 TOOLS = [
     {
+        "name": "tracker_preview_work_item_publication",
+        "description": "Preview an exact native batch of already refined work items. Does not write.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["items"],
+            "properties": {"items": {"type": "array", "items": {"type": "object"}}},
+        },
+    },
+    {
+        "name": "tracker_commit_work_item_publication",
+        "description": "Publish or recover the exact separately approved batch and verify native read-back.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["items", "approvalDigest"],
+            "properties": {
+                "items": {"type": "array", "items": {"type": "object"}},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "tracker_preview_done_action",
         "description": "Preview correction or recurrence of a completed local item.",
         "inputSchema": {
@@ -280,6 +301,15 @@ TOOLS = [
         },
     },
     {
+        "name": "tracker_assess_story_planning",
+        "description": "Read native planning prerequisites and return a verified Ready preview or the exact missing prerequisites. Does not write or approve.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {"ref": {"type": "string"}},
+        },
+    },
+    {
         "name": "tracker_preview_story_ready",
         "description": "Preview Story Ready prerequisites without changing tracker state.",
         "inputSchema": {
@@ -289,8 +319,31 @@ TOOLS = [
                 "ref": {"type": "string"},
                 "key": {"type": "string"},
                 "revisions": {"type": "object"},
-                "files": {"type": "array"},
-                "coverage": {"type": "array"},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "action"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "action": {
+                                "type": "string",
+                                "enum": ["create", "modify", "delete"],
+                            },
+                        },
+                    },
+                },
+                "coverage": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["requirement", "task"],
+                        "properties": {
+                            "requirement": {"type": "string"},
+                            "task": {"type": "string"},
+                        },
+                    },
+                },
             },
         },
     },
@@ -492,6 +545,27 @@ def handle_call(
             )
         tracker = tracker_adapter(config.tracker)
         match name:
+            case (
+                "tracker_preview_work_item_publication"
+                | "tracker_commit_work_item_publication"
+            ):
+                from .work_item_publication import publication
+
+                approved = args.get("approvalDigest")
+                if name == "tracker_commit_work_item_publication" and (
+                    not isinstance(approved, str) or not approved
+                ):
+                    raise IntegrationError(
+                        "publication_invalid", "Supply exact publication approval."
+                    )
+                return publication(
+                    tracker,
+                    config,
+                    args.get("items"),
+                    approved
+                    if name == "tracker_commit_work_item_publication"
+                    else None,
+                )
             case "tracker_preview_done_action":
                 from .done_action import preview
 
@@ -733,6 +807,10 @@ def handle_call(
                         "invalid_arguments",
                         "The Ready snapshot is incomplete or invalid.",
                     ) from error
+            case "tracker_assess_story_planning":
+                from scripts.integrations.story_ready import assess_story_planning
+
+                return assess_story_planning(tracker, config, args["ref"])
             case "tracker_preview_story_ready":
                 from scripts.integrations.story_ready import preview_story_ready
 

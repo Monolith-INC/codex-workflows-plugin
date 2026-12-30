@@ -1225,17 +1225,33 @@ class LocalTrackerStore:
         path = self.artifacts_root / str(record["key"]) / filename
         confined(self.root, path.relative_to(self.root).as_posix())
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            with path.open("x", encoding="utf-8") as destination:
-                destination.write(
-                    _encode_artifact_envelope(
-                        kind=kind, title=title, revision=revision, content=content
-                    )
-                )
-        except FileExistsError as exc:
+        # Preserve native publication order in the same atomic board edit as
+        # the artifact. Hash filenames cannot identify the current revision.
+        updated = {
+            **record,
+            "checkpointArtifactOrder": [
+                *(p.name for p in self._ordered_artifact_paths(record)),
+                path.name,
+            ],
+        }
+        if path.exists():
             raise IntegrationError(
                 "board_write_conflict", "Artifact destination already exists."
-            ) from exc
+            )
+        commit_edits(
+            self.root,
+            self.journal,
+            (
+                FileEdit(
+                    path.relative_to(self.root).as_posix(),
+                    None,
+                    _encode_artifact_envelope(
+                        kind=kind, title=title, revision=revision, content=content
+                    ),
+                ),
+                *self._record_edits(_path, record, updated, _path),
+            ),
+        )
         return self._artifact(
             path,
             kind=kind,

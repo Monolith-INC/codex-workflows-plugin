@@ -18,6 +18,12 @@ Sequenced deliverables.
 
 Checkbox list with estimates.
 
+## File Inventory
+
+List one exact project-relative file per bullet using `- modify: path`,
+`- create: path`, or `- delete: path`. Inspect the codebase and bind the paths
+to the delivery tasks.
+
 ## Dependencies
 
 Teams, flags, migrations.
