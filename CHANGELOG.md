@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.35
+
+- Promote the qualified native Markdown tracker, exact Story migration, durable checkpoint handling, artifact publication, and guarded active Task completion from dev.1–dev.12.
+
 ## 0.5.35-dev.12
 
 - Support guarded completion of an active local Task while requiring its native Definition of Done; preserve exact Backlog reconciliation.
