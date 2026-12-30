@@ -11,6 +11,48 @@ The separate `workflow-integrations` MCP gateway owns provider transport. Tracke
 
 Bootstrap selects a tracker (Linear, Azure DevOps Boards, or local tracker), an SCM (GitHub or Azure Repos), provider mappings, and optional branch and pull request naming conventions. Hooks enforce the selected branch convention, one mapped work item per worktree, `in_progress` state before writes, artifact prerequisites, and completion evidence. Provider failures fail closed. `/skip-tracker` pauses only tracker-backed enforcement; SCM workflows and protected-branch Git safety remain active until `/resume-tracker` restores tracking.
 
+## Execute an active Story
+
+When the native `tracker_resume_story` result for the current Git HEAD is
+`in-progress` with next action `implement-work`, continue the same Story.
+This is a logical action, not a request to locate a skill with that name.
+Accept the Story reference as the input. Keep the existing branch, approved
+Start receipt and implementation authorization; do not repeat unchanged
+approval or create a new plan. If native recovery cannot verify Start, use
+`start-ticket` to resolve the specific failure before editing.
+
+1. Read the Story, complete child list and linked artifacts with
+   `tracker_get_work_item`, `tracker_list_children` and `tracker_list_artifacts`.
+   Use the exact approved requirements, technical specification and plan
+   identified by the Ready/Start evidence. The successful native Story resume
+   has already recovered Start and checked those exact artifacts. Do not
+   reopen Ready on an active Story or replace the plan with another format.
+2. Follow the plan's explicit Task mapping, dependencies and staging needs.
+   Resume the active unfinished Task first. Otherwise select the next
+   unfinished Task on the same Story. Reuse actual completion evidence;
+   do not count operational staging, review or breakdown as delivery Tasks.
+3. Obtain the Task brief from the Task description and its Definition of Done,
+   bound requirement IDs and relevant approved plan section, including the
+   file inventory and checks. Perform the work inline under the native scope
+   and tracking guards, or delegate this bounded brief if authorized.
+   Activate the selected Task through the native activation workflow and
+   verify its current state before work.
+4. Record actual work and verification on the same Task. On the local
+   Markdown board preserve the YAML identity and original description;
+   fill Result, Work, Verification and the Task's Definition of Done with
+   real evidence. Mark Done through the native tracker transition only when
+   its checks and Definition of Done pass; read back the original Task state.
+   On failure, retain the Task and explain the reason with exact references.
+   Resolve or retry the same Task rather than opening a different one.
+5. After all delivery and staging Tasks have completed, run the plan's
+   required final checks against the exact current changes. Preserve test
+   evidence, exceptions and unresolved limits. Do not report implementation
+   verification as passed while delivery work is incomplete. Use the native
+   review workflow, with preflight for a local branch before a pull request
+   and postflight only for a verified open pull request. Respect the project's
+   separate publication and delivery authorization; never open a pull
+   request to satisfy a review prerequisite without that authorization.
+
 ## Small edits without a ticket
 
 Before invoking an editing tool without a verified ticket, check the configured
