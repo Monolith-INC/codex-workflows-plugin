@@ -12,6 +12,27 @@ from .contracts import IntegrationError, LogicalState
 
 TOOLS = [
     {
+        "name": "tracker_preview_work_item_publication",
+        "description": "Preview an exact native batch of already refined work items. Does not write.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["items"],
+            "properties": {"items": {"type": "array", "items": {"type": "object"}}},
+        },
+    },
+    {
+        "name": "tracker_commit_work_item_publication",
+        "description": "Publish or recover the exact separately approved batch and verify native read-back.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["items", "approvalDigest"],
+            "properties": {
+                "items": {"type": "array", "items": {"type": "object"}},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "tracker_preview_done_action",
         "description": "Preview correction or recurrence of a completed local item.",
         "inputSchema": {
@@ -492,6 +513,27 @@ def handle_call(
             )
         tracker = tracker_adapter(config.tracker)
         match name:
+            case (
+                "tracker_preview_work_item_publication"
+                | "tracker_commit_work_item_publication"
+            ):
+                from .work_item_publication import publication
+
+                approved = args.get("approvalDigest")
+                if name == "tracker_commit_work_item_publication" and (
+                    not isinstance(approved, str) or not approved
+                ):
+                    raise IntegrationError(
+                        "publication_invalid", "Supply exact publication approval."
+                    )
+                return publication(
+                    tracker,
+                    config,
+                    args.get("items"),
+                    approved
+                    if name == "tracker_commit_work_item_publication"
+                    else None,
+                )
             case "tracker_preview_done_action":
                 from .done_action import preview
 
