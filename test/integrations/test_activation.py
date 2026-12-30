@@ -38,6 +38,8 @@ def configure(root, storage):
                 "scm": {"adapter": "github"},
                 "tracker": {
                     "adapter": "local_tracker",
+                    "storageFormat": storage,
+                    **({"toolkitExecutable": TOOLKIT} if storage == "markdown" else {}),
                     "connection": {
                         "command": sys.executable,
                         "args": [*provider_args, "--toolkit-executable", TOOLKIT]
@@ -92,7 +94,10 @@ class ActivationGatewayTests(unittest.TestCase):
                     states(store, ids),
                     ("in_progress",) * (level + 1) + ("backlog",) * (4 - level),
                 )
-                self.assertEqual(store.list_artifacts(ids[level]), [])
+                self.assertEqual(
+                    [a.kind for a in store.list_artifacts(ids[level])],
+                    ["workflow-activation-checkpoint"],
+                )
 
     @unittest.skipUnless(
         Path(TOOLKIT).is_file(), "Requires the released Toolkit executable"
@@ -111,7 +116,10 @@ class ActivationGatewayTests(unittest.TestCase):
             )
             self.assertEqual(states(store, ids), ("in_progress",) * 4 + ("backlog",))
             self.assertEqual(store.get_work_item(ids[1]).provider_data, feature_before)
-            self.assertEqual(store.list_artifacts(ids[2]), [])
+            self.assertEqual(
+                [a.kind for a in store.list_artifacts(ids[2])],
+                ["workflow-activation-checkpoint"],
+            )
 
     def test_terminal_ancestor_blocks_before_writing_target(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,7 +182,10 @@ class ActivationGatewayTests(unittest.TestCase):
             self.assertEqual(result["status"], "activated")
             self.assertEqual(result["changedIds"], [ids[2], ids[1], ids[0]])
             self.assertEqual(states(store, ids), ("in_progress",) * 4 + ("backlog",))
-            self.assertEqual(store.list_artifacts(ids[2]), [])
+            self.assertEqual(
+                [a.kind for a in store.list_artifacts(ids[2])],
+                ["workflow-activation-checkpoint"],
+            )
 
     def test_a_failed_target_write_leaves_ancestors_untouched(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,9 +199,8 @@ class ActivationGatewayTests(unittest.TestCase):
                 preview = handle_call(
                     "tracker_activate_work_item", {"ref": ids[3]}, project_root=root
                 )
-                with patch.object(
-                    tracker,
-                    "transition_work_item",
+                with patch(
+                    "scripts.integrations.activation_checkpoint._write",
                     side_effect=IntegrationError(
                         "provider_denied", "No permission to activate."
                     ),
@@ -203,7 +213,8 @@ class ActivationGatewayTests(unittest.TestCase):
             self.assertEqual(result["status"], "incomplete")
             self.assertEqual(result["failedId"], ids[3])
             self.assertEqual(result["confirmedIds"], [])
-            transition.assert_called_once_with(ids[3], "in_progress")
+            self.assertEqual(transition.call_count, 1)
+            self.assertEqual(transition.call_args.args[2]["ref"], ids[3])
             self.assertEqual(states(store, ids), ("backlog",) * 5)
 
     def test_a_lost_ancestor_reply_reconciles_without_rewriting_confirmed_items(self):
@@ -212,11 +223,11 @@ class ActivationGatewayTests(unittest.TestCase):
             store = configure(root, "json")
             ids = hierarchy(store)
             tracker = tracker_adapter(load_config(root).tracker)
-            actual_transition = tracker.transition_work_item
+            from scripts.integrations.activation_checkpoint import _write
 
-            def lose_feature_reply(ref, state):
-                result = actual_transition(ref, state)
-                if ref == ids[1]:
+            def lose_feature_reply(config, scope, request):
+                result = _write(config, scope, request)
+                if request["ref"] == ids[1]:
                     raise IntegrationError(
                         "provider_timeout", "Reply lost after commit."
                     )
@@ -228,28 +239,33 @@ class ActivationGatewayTests(unittest.TestCase):
                 preview = handle_call(
                     "tracker_activate_work_item", {"ref": ids[3]}, project_root=root
                 )
-                with patch.object(
-                    tracker, "transition_work_item", side_effect=lose_feature_reply
-                ):
+                with patch(
+                    "scripts.integrations.activation_checkpoint._write",
+                    side_effect=lose_feature_reply,
+                ) as transition:
                     result = handle_call(
                         "tracker_activate_work_item",
                         {"ref": ids[3], "expectedPlan": preview["planId"]},
                         project_root=root,
                     )
-                self.assertEqual(result["status"], "incomplete")
-                self.assertEqual(result["confirmedIds"], [ids[3], ids[2]])
-                self.assertEqual(result["pendingIds"], [ids[1], ids[0]])
+                self.assertEqual(result["status"], "activated")
                 self.assertEqual(
-                    states(store, ids),
-                    ("backlog", "in_progress", "in_progress", "in_progress", "backlog"),
+                    [call.args[2]["ref"] for call in transition.call_args_list],
+                    list(reversed(ids[:4])),
+                )
+                self.assertEqual(
+                    states(store, ids), ("in_progress",) * 4 + ("backlog",)
+                )
+                self.assertTrue(
+                    all(len(store.list_artifacts(ref)) == 1 for ref in ids[:4])
                 )
                 recovery = handle_call(
                     "tracker_activate_work_item",
                     {"ref": ids[3], "reconcile": True},
                     project_root=root,
                 )
-                with patch.object(
-                    tracker, "transition_work_item", wraps=actual_transition
+                with patch(
+                    "scripts.integrations.activation_checkpoint._write", wraps=_write
                 ) as transition:
                     result = handle_call(
                         "tracker_activate_work_item",
@@ -260,9 +276,8 @@ class ActivationGatewayTests(unittest.TestCase):
                         },
                         project_root=root,
                     )
-            transition.assert_called_once_with(ids[0], "in_progress")
-            self.assertEqual(result["status"], "activated")
-            self.assertEqual(states(store, ids), ("in_progress",) * 4 + ("backlog",))
+                transition.assert_not_called()
+                self.assertEqual(result["status"], "activated")
             store.transition_work_item(ids[3], "done")
             self.assertEqual(
                 states(store, ids),

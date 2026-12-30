@@ -96,9 +96,10 @@ reports the conflict.
   `--runtime-dir /absolute/path/to/your-app/.codex-workflows`. Repeat for each
   host you want to manage. Existing server entries stay in place.
 - `verify` reads ownership, compares the selected entries with the recorded
-  runtime definitions, and checks the launcher files. Restart the host after
-  changes. Codex requires project trust, and Claude Code handles project-server
-  approval in the client.
+  runtime definitions, and checks the launcher files. On Codex, supported
+  per-tool approval settings on already-owned entries are preserved during
+  verification and repeat install. Restart the host after changes. Codex requires
+  project trust, and Claude Code handles project-server approval in the client.
 - `repair` restores missing owned entries or fields. It reports a conflict
   when an owned value changed or a user added fields inside its entry.
 - `uninstall` removes selected owned registrations and clears their ownership
@@ -292,7 +293,7 @@ template, and tracking mode. A representative local-tracker setup looks like:
 
 ### Markdown tracker setup
 
-JSON remains the default. To opt into Markdown, install Agile Backlog Toolkit v0.13.0 separately and select Markdown in the interactive installer. The installer previews the board root, lane folders, sharing policy, and Toolkit readiness and asks for separate confirmation. For noninteractive setup, run `python3 -m scripts.installer.bootstrap --dest /path/to/project --tracker local_tracker --scm github --local-tracker-format markdown --toolkit-executable /absolute/path/to/agile-backlog-toolkit/bin/agile-backlog-toolkit` once to preview, then repeat it with `--confirm-markdown-tracker`. Set `--local-tracker-root`, `--local-tracker-storage` (`committed` or `ignored`), and `--local-tracker-lanes` (a JSON mapping of the five logical states to folder names) as needed. The readiness check does not verify the Toolkit version. See the [Markdown tracker guide](docs/markdown-local-tracker.md) for reconciliation, recovery, and import instructions.
+Markdown is the default for new local tracker installations. Existing tracker configurations remain unchanged on a routine upgrade. Supply the installed Agile Backlog Toolkit executable; the setup previews root, lane mapping, sharing policy and Toolkit readiness before confirmation. Use `--local-tracker-root`, `--local-tracker-storage`, and `--local-tracker-lanes` for project choices. For noninteractive installation, preview with `python3 -m scripts.installer.bootstrap --dest /path/to/project --tracker local_tracker --scm github --toolkit-executable /absolute/path/to/agile-backlog-toolkit/bin/agile-backlog-toolkit`, then repeat with `--confirm-markdown-tracker`. Use explicit `--local-tracker-format json` for legacy JSON compatibility. See the [Markdown tracker guide](docs/markdown-local-tracker.md).
 
 ### Local tracker
 
@@ -304,45 +305,20 @@ adapter still goes through configured provider bindings; the provider is a
 project-local MCP server at
 `.codex-workflows/scripts/integrations/run_local_tracker.py`.
 
-When selected during bootstrap, the plugin creates:
+New Markdown local setup suggests `AI_Codex/Tickets/` when `AI_Codex/` exists, otherwise `Tickets/`. The root and lane names are configurable. For example:
 
 ```text
-.local-tracker/
-  backlog/
-  ready/
-  in_progress/
-  done/
-  canceled/
+AI_Codex/Tickets/
+  Backlog/
+    user-story-0001-see-weekly-tasks.md
+  Ready/
+  Active/
+  Done/
+  Canceled/
   artifacts/
 ```
 
-Work items are JSON records stored in the folder matching their current state.
-Keys are stable and role-specific, for example `EPIC-0001`, `FEATURE-0001`,
-`STORY-0001`, `TASK-0001`, and `BUG-0001`. Transitions move the record between
-state folders. Artifacts are versioned under `.local-tracker/artifacts/<key>/`,
-so `/write-spec`, `/review-pr`, and `/resolve-ticket` can publish durable local
-evidence without any external account.
-
-A local work item record is intentionally plain JSON so it can be reviewed,
-diffed, and committed:
-
-```json
-{
-  "id": "STORY-0001",
-  "key": "STORY-0001",
-  "role": "user_story",
-  "title": "Add Markdown quality gate",
-  "state": "in_progress",
-  "parent": "FEATURE-0001",
-  "children": ["TASK-0001"],
-  "links": [
-    {
-      "type": "pull_request",
-      "url": "https://github.com/acme/app/pull/17"
-    }
-  ]
-}
-```
+Each work item has a stable role-specific reference (`EPIC-0001`, `FEATURE-0002`, `STORY-0003`, `TASK-0004`, `BUG-0005`) from one permanent numeric sequence. One Markdown document stores typed YAML frontmatter and the managed body. Names include the work-item type, number and title; native transitions move files between lanes. Versioned artifacts and guarded lifecycle receipts live under `artifacts/<key>/`. Existing JSON boards keep their configured storage format and remain available for explicit migration. The local tracker owns the guarded Ready, Start and Delivery writes for both native encodings.
 
 The supported hierarchy is:
 
@@ -353,8 +329,7 @@ Epic -> Feature -> User Story -> Task
 
 Committed storage is the default, which makes tracker state part of repository
 history. During bootstrap, choose ignored storage when local records should be
-private to the worktree; the installer will manage the `.gitignore` entry for
-`.local-tracker/`.
+private to the worktree; the installer will manage the `.gitignore` entry for the selected tracker root.
 
 ### Quality gate
 

@@ -1,0 +1,1 @@
+PyYAML 6.0.2, pure Python modules, MIT license. Source: PyPI PyYAML-6.0.2-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl, SHA-256 ec031d5d2feb36d1d1a24380e4db6d43695f3748343d99434e6f5f9156aaa2ed. Omitted optional C extension and cyaml.py; no runtime dependency on host Python YAML packages.

@@ -322,16 +322,36 @@ class ImportTests(unittest.TestCase):
             apply_import(self.store, self.project, manifest, preview["approval_digest"])
         self.assertEqual([], list(outside.iterdir()))
 
-    def test_unsupported_frontmatter_is_unresolved(self):
-        self.write(
-            "bad.md",
-            "---\ntitle: Story\nwork_item_type: user_story\ntags:\n  - nested\n---\nText\n",
-        )
-        preview = preview_import(
-            self.store, self.project, {"scope": "s", "items": [{"file": "bad.md"}]}
-        )
-        self.assertEqual((), preview["items"])
-        self.assertIn("frontmatter", preview["unresolved"][0]["message"])
+    def test_structured_source_frontmatter_is_preserved_as_provenance(self):
+        content = "---\ntitle: Story\nwork_item_type: user_story\ntags:\n  - nested\n---\nText\n"
+        self.write("structured.md", content)
+        manifest = {"scope": "s", "items": [{"file": "structured.md"}]}
+        preview = preview_import(self.store, self.project, manifest)
+        self.assertEqual(1, len(preview["items"]))
+        self.assertFalse(preview["unresolved"])
+        apply_import(self.store, self.project, manifest, preview["approval_digest"])
+        document = self.store.markdown_snapshot()[0][2]
+        self.assertIn("> tags:", document)
+        self.assertIn(">   - nested", document)
+
+    def test_unsafe_or_ambiguous_frontmatter_is_unresolved(self):
+        for header in (
+            "title: Story\ntitle: Other",
+            "title: &name Story\ntags: *name",
+            "title: !!python/object/apply:os.system ['no']",
+            "title: [ambiguous]",
+        ):
+            with self.subTest(header=header):
+                self.write(
+                    "bad.md", f"---\n{header}\nwork_item_type: user_story\n---\nText\n"
+                )
+                preview = preview_import(
+                    self.store,
+                    self.project,
+                    {"scope": "s", "items": [{"file": "bad.md"}]},
+                )
+                self.assertEqual((), preview["items"])
+                self.assertTrue(preview["unresolved"])
 
     def test_local_change_after_preview_rejects_apply(self):
         self.write(

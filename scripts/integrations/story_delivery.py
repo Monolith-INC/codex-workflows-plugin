@@ -231,11 +231,24 @@ def resume_story(
     adapter: Any, config: Any, ref: str, head: str | None
 ) -> dict[str, Any]:
     story = read_tracker_item(adapter, ref)
-    if story.id != ref or story.kind != WorkItemKind.USER_STORY:
+    if story.kind != WorkItemKind.USER_STORY:
         raise IntegrationError(
             "story_changed",
             "The published Story could not be verified by its existing ID.",
         )
+    if story.id != ref:
+        from .active_migration import recover
+
+        migrated = recover(adapter, config, story.id)
+        if migrated is None:
+            raise IntegrationError(
+                "story_changed", "The original Story alias has no verified migration."
+            )
+        return {
+            **assess_story_progress(adapter, story.id, head),
+            "previousId": ref,
+            "migrationDigest": migrated["migrationDigest"],
+        }
     kinds = checkpoint_kinds(config)
     published = {
         "kind": "story-progress",
@@ -268,6 +281,14 @@ def resume_story(
             "authorization": "implementation-start-required",
         }
     if story.state == LogicalState.IN_PROGRESS:
+        from .active_migration import recover
+
+        migrated = recover(adapter, config, ref) if not start else None
+        if migrated is not None:
+            return {
+                **assess_story_progress(adapter, ref, head),
+                "migrationDigest": migrated["migrationDigest"],
+            }
         if not start and activation_precedes_start(story, artifacts, kinds):
             if not ready:
                 return published

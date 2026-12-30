@@ -19,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from integrations.branch_convention import UUID_KEY  # noqa: E402
 from ticket_flow import local_associations, source_branch, tracker_scope  # noqa: E402
 from ticket_flow_associations import (  # noqa: E402
     REGISTRY,
@@ -132,7 +133,7 @@ COMBINED_STATE = "workflow.combinedDeliveries"
 PAUSE_STATE = "workflow.ticketFlowPause"
 TICKET_RECORDS = "workflow.ticketFlowRecords"
 PAUSE_RECORDS = "workflow.ticketFlowPauseRecords"
-KEY = r"(?:[A-Z][A-Z0-9]*-)?[0-9]+"
+KEY = rf"(?:{UUID_KEY}|(?:[A-Z][A-Z0-9]*-)?[0-9]+)"
 BRANCH = re.compile(rf"[a-z][a-z0-9-]*/({KEY})-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 PR_NUMBER = re.compile(r"[1-9][0-9]*")

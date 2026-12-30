@@ -213,6 +213,15 @@ else:
         self.assertEqual(self.flow("key").strip(), "WORK-1")
         self.assertIn("WORK-1-first", self.flow("resume"))
 
+    def test_resume_registers_existing_local_uuid_story(self):
+        key = "b36e4594-a951-4563-9cab-75d54c63e046"
+        name = f"user-story/{key}-weekly-repeats"
+        self.git(self.repo, "switch", "-c", name)
+        self.assertEqual(self.flow("branch-key", name).strip(), key)
+        self.assertIn(name, self.flow("resume"))
+        self.assertEqual(self.flow("key").strip(), key)
+        self.assertIn(name, self.flow("resume"))
+
     def test_existing_paused_branch_keeps_its_primary_key_after_convention_changes(
         self,
     ):

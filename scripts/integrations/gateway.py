@@ -335,7 +335,18 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "required": ["ref", "state"],
-            "properties": {"ref": {"type": "string"}, "state": {"type": "string"}},
+            "properties": {
+                "ref": {"type": "string"},
+                "state": {"type": "string"},
+                "expectedState": {
+                    "type": "string",
+                    "description": "For guarded local Task Done: in_progress for normal work, or backlog for exact reconciliation. Native Definition of Done still applies.",
+                },
+                "expectedTask": {
+                    "type": "object",
+                    "description": "Exact parent, title and description; required for backlog reconciliation and optional for an in_progress Task.",
+                },
+            },
         },
     },
     {
@@ -800,6 +811,25 @@ def handle_call(
                         "Preview the changed activation plan again.",
                     )
                 return apply_activation(tracker, plan, config)
+            case "tracker_transition_work_item" if (
+                "expectedState" in args or "expectedTask" in args
+            ):
+                if (
+                    tracker.config.get("adapter") != "local_tracker"
+                    or args["state"] != "done"
+                ):
+                    raise IntegrationError(
+                        "unsupported_capability",
+                        "Exact Task completion requires the native local tracker.",
+                    )
+                return _serialize(
+                    tracker.transition_work_item(
+                        args["ref"],
+                        args["state"],
+                        expected_state=args.get("expectedState"),
+                        expected_task=args.get("expectedTask"),
+                    )
+                )
             case "tracker_transition_work_item" if (
                 args["state"] == LogicalState.IN_PROGRESS
             ):

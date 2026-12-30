@@ -70,7 +70,10 @@ If required specifications are missing, invoke write-spec and publish resulting 
 
 When the project requires a protected Ready checkpoint, call
 `tracker_preview_story_ready` with the selected Story, exact specification
-revisions, file inventory and requirement-to-task links. Present the returned
+revisions, file inventory and requirement-to-delivery-Task links. Tasks with an explicit
+leading `task_role: staging`, `review` or `breakdown` metadata entry are operational.
+Breakdown must already be Done. Unmarked Tasks are delivery Tasks. Do not fabricate
+requirement links for operational Tasks or infer roles from titles. Present the returned
 snapshot for the project's Ready approval. After approval, call
 `tracker_commit_story_ready` with that unchanged snapshot and approval digest.
 Confirm the returned receipt before proceeding; a retry with the same snapshot

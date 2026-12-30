@@ -329,11 +329,11 @@ def _confirmed(
     return restored == snapshot
 
 
-def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
+def bundled_local_connection(config: Any) -> bool:
     connection = config.tracker.get("connection")
     args = connection.get("args") if isinstance(connection, dict) else None
     command = connection.get("command") if isinstance(connection, dict) else None
-    if not (
+    return bool(
         isinstance(command, str)
         and re.fullmatch(r"python(?:3(?:\.\d+)?)?", Path(command).name)
         and isinstance(args, list)
@@ -341,7 +341,11 @@ def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
         and isinstance(args[0], str)
         and Path(args[0]).resolve()
         == Path(__file__).with_name("run_local_tracker.py").resolve()
-    ):
+    )
+
+
+def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
+    if not bundled_local_connection(config):
         return False
     kinds = checkpoint_kinds(config)
     checkpoint = request.get("checkpoint")
@@ -350,8 +354,8 @@ def _bundled_story_connection(config: Any, request: dict[str, Any]) -> bool:
         request.get("operation") == "commit_checkpoint"
         and request.get("to") in ("ready", "in_progress")
         and isinstance(checkpoint, dict)
-        and checkpoint.get("kind") == kinds["ready"]
-        and request.get("activeKind") == kinds["ready"]
+        and checkpoint.get("kind") in (kinds["ready"], kinds["activation"])
+        and request.get("activeKind") == checkpoint.get("kind")
     ) or (
         request.get("operation") == "transition_work_item"
         and request.get("state") == "in_progress"
@@ -395,7 +399,6 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
     if (
         connection is None
         and config.tracker.get("adapter") == "local_tracker"
-        and config.tracker.get("storageFormat", "json") == "json"
         and scope.get("adapter") == "local"
         and _bundled_story_connection(config, request)
     ):
@@ -422,6 +425,10 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
             "unsupported_capability", "Configure a guarded checkpoint connection."
         )
     env_name, tool = connection.get("grantEnv"), connection.get("tool")
+    grant_mode = connection.get("grantMode", "request")
+    if grant_mode not in ("request", "requestDigest"):
+        raise IntegrationError("invalid_config", "Unknown checkpoint grant mode.")
+    compact_grant = story_grant or grant_mode == "requestDigest"
     if (
         not isinstance(env_name, str)
         or not re.fullmatch(r"[A-Z_][A-Z0-9_]*", env_name)
@@ -436,7 +443,7 @@ def _write(config: Any, scope: dict[str, Any], request: dict[str, Any]) -> Any:
             "destination": scope["destination"],
             **(
                 {"requestDigest": digest(request)}
-                if story_grant
+                if compact_grant
                 else {"request": request}
             ),
         },
@@ -946,7 +953,17 @@ def recover_story_start(
     adapter: Any, config: Any, ref: str, ready_revision: str, branch: str
 ) -> dict[str, Any]:
     """Recover only a confirmed Start receipt for the same Story and branch."""
-    plan = _recovery_plan(adapter, config, ref, ready_revision, branch)
+    try:
+        plan = _recovery_plan(adapter, config, ref, ready_revision, branch)
+    except IntegrationError as error:
+        if error.code != "start_unconfirmed":
+            raise
+        from .active_migration import recover
+
+        migrated = recover(adapter, config, ref, ready_revision, branch)
+        if migrated is not None:
+            return migrated
+        raise
     if not _start_confirmed(adapter, config, plan):
         raise IntegrationError(
             "start_unconfirmed", "The matching Start receipt could not be verified."

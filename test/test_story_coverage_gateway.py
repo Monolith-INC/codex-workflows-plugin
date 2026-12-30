@@ -205,14 +205,15 @@ class StoryCoverageGatewayTests(unittest.TestCase):
                 preview,
                 handle_call("tracker_preview_story_ready", ready, project_root=root),
             )
-            marker = json.dumps({"id": story.id, "originId": story.id})
-            store.publish_artifact(
-                story.id,
-                "workflow-activation-checkpoint",
-                "Activity",
-                marker,
-                "sha256:" + "a" * 64,
+            activation = handle_call(
+                "tracker_activate_work_item", {"ref": story.id}, project_root=root
             )
+            applied = handle_call(
+                "tracker_activate_work_item",
+                {"ref": story.id, "expectedPlan": activation["planId"]},
+                project_root=root,
+            )
+            self.assertEqual(applied["status"], "activated")
             changed = handle_call(
                 "tracker_preview_story_ready", ready, project_root=root
             )

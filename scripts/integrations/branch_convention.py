@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 from functools import reduce
 
+UUID_KEY = (
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
 
 def valid_branch_template(template: object) -> bool:
     return isinstance(template, str) and (template == "" or "{key}" in template)
@@ -18,7 +22,7 @@ def branch_key(template: str, branch: str) -> str | None:
             re.escape(replacement[0]), replacement[1]
         ),
         (
-            ("{key}", r"(?P<key>[A-Za-z][A-Za-z0-9_-]*-?[0-9]+|[0-9]+)"),
+            ("{key}", rf"(?P<key>{UUID_KEY}|[A-Za-z][A-Za-z0-9_-]*-?[0-9]+|[0-9]+)"),
             ("{category}", r"[A-Za-z0-9_-]+"),
             ("{slug}", r"[A-Za-z0-9_-]+"),
             ("{user}", r"[A-Za-z0-9_-]+"),

@@ -231,7 +231,12 @@ def handle_call(name: str, args: dict[str, Any], store: LocalTrackerStore) -> An
         case "list_children":
             return store.list_children(args["ref"])
         case "transition_work_item":
-            return store.transition_work_item(args["ref"], args["state"])
+            return store.transition_work_item(
+                args["ref"],
+                args["state"],
+                expected_state=args.get("expectedState"),
+                expected_task=args.get("expectedTask"),
+            )
         case "publish_artifact":
             return store.publish_artifact(
                 args["ref"],
@@ -270,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reconcile-board", action="store_true")
     parser.add_argument("--reassign-collision", metavar="RELATIVE_PATH")
     parser.add_argument("--import-manifest", type=Path)
+    parser.add_argument("--migrate-active-story")
+    parser.add_argument("--migration-apply-digest")
     parser.add_argument("--import-apply-digest")
     parser.add_argument("--import-merge", action="append", default=[])
     parser.add_argument("--format-manifest", type=Path)
@@ -289,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.reconcile_board,
                 args.reassign_collision,
                 args.import_manifest,
+                args.migrate_active_story,
                 args.sync_ref,
                 args.sync_children_ref,
                 args.format_manifest,
@@ -297,6 +305,10 @@ def main(argv: list[str] | None = None) -> int:
         > 1
     ):
         parser.error("Choose only one board or import operation.")
+    if args.migration_apply_digest and not args.migrate_active_story:
+        parser.error("--migration-apply-digest requires --migrate-active-story.")
+    if args.migrate_active_story and args.storage_format != "markdown":
+        parser.error("Active Story migration requires Markdown storage.")
     if args.format_apply_digest and not args.format_manifest:
         parser.error("--format-apply-digest requires --format-manifest.")
     if (args.sync_confirm_baseline or args.sync_resolve) and not args.sync_ref:
@@ -327,13 +339,27 @@ def main(argv: list[str] | None = None) -> int:
         {
             "projectRoot": str(args.project_root.resolve()),
             "root": args.root,
-            "readOnly": bool(args.import_manifest and not args.import_apply_digest),
+            "readOnly": bool(
+                args.import_manifest
+                and not args.import_apply_digest
+                or args.migrate_active_story
+            ),
             "lanes": json.loads(args.lanes) if args.lanes else None,
             "artifactsLane": args.artifacts_lane,
             "storageFormat": args.storage_format,
             "toolkitExecutable": str(args.toolkit_executable or ""),
         }
     )
+    if args.migrate_active_story:
+        from scripts.integrations.active_migration import apply, preview
+
+        result = (
+            apply(store, args.migrate_active_story, args.migration_apply_digest)
+            if args.migration_apply_digest
+            else preview(store, args.migrate_active_story)
+        )
+        print(json.dumps(result))
+        return 0
     if args.format_manifest:
         from scripts.integrations.sync_batch import apply_formatting, preview_formatting
 

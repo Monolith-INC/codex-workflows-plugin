@@ -27,7 +27,7 @@ CONFIG_PATHS = {
     "codex": Path(".codex/config.toml"),
     "cursor": Path(".cursor/mcp.json"),
 }
-OPERATIONS = ("install", "adopt", "verify", "repair", "uninstall")
+OPERATIONS = ("install", "adopt", "verify", "repair", "upgrade", "uninstall")
 ABSENT = object()
 
 
@@ -65,12 +65,36 @@ def _same_or_missing(actual: object, expected: object) -> bool:
             return actual == expected
 
 
+def _codex_approval_metadata_matches(actual: object, expected: object) -> bool:
+    """Accept only supported host-managed approval leaves; never change them."""
+    match actual, expected:
+        case dict() as present, dict() as managed:
+            tools = present.get("tools")
+            return (
+                isinstance(tools, dict)
+                and bool(tools)
+                and {key: value for key, value in present.items() if key != "tools"}
+                == managed
+                and all(
+                    isinstance(policy, dict)
+                    and policy.keys() == {"approval_mode"}
+                    and policy["approval_mode"]
+                    in ("auto", "prompt", "writes", "approve")
+                    for policy in tools.values()
+                )
+            )
+        case _:
+            return False
+
+
 def _plan_registration(
     operation: str,
     name: str,
     current: Registration,
     requested: Registration,
     recorded_config: dict | None,
+    *,
+    host: str | None = None,
 ) -> Registration | Conflict:
     match operation, current.runtime, current.config:
         case "install", None, actual if actual is ABSENT:
@@ -83,11 +107,27 @@ def _plan_registration(
             return Conflict(
                 f"{name} is unmanaged. Install an absent entry or adopt an exact match."
             )
+        case "upgrade", _, actual if (
+            actual == recorded_config or actual == requested.config
+        ):
+            return requested
+        case "upgrade", _, actual if host == "codex" and (
+            _codex_approval_metadata_matches(actual, recorded_config)
+            or _codex_approval_metadata_matches(actual, requested.config)
+        ):
+            return Registration(
+                requested.runtime, {**requested.config, "tools": actual["tools"]}
+            )
         case "install" | "adopt", runtime, _ if runtime != requested.runtime:
             return Conflict(
                 f"{name} is owned at a different runtime path. Uninstall it before changing paths."
             )
         case "install" | "adopt" | "verify", _, actual if actual == recorded_config:
+            return current
+        case "install" | "verify", _, actual if (
+            host == "codex"
+            and _codex_approval_metadata_matches(actual, recorded_config)
+        ):
             return current
         case "install" | "adopt" | "verify", _, _:
             return Conflict(
@@ -326,6 +366,8 @@ def _plan(
     receipt: dict[str, str],
     names: tuple[str, ...],
     runtime: Path,
+    *,
+    host: str | None = None,
 ) -> dict[str, Registration] | Conflict:
     plans = {
         name: _plan_registration(
@@ -336,6 +378,7 @@ def _plan(
             owned_mcp_servers(Path(receipt[name]), project)[name]
             if name in receipt
             else None,
+            host=host,
         )
         for name in names
     }
@@ -370,7 +413,9 @@ def _manage(args: argparse.Namespace, project: Path, runtime: Path) -> None:
     )
     before = _server_map(data, key)
     names = tuple(sorted(set(args.server)))
-    plan = _plan(args.operation, project, expected, before, receipt, names, runtime)
+    plan = _plan(
+        args.operation, project, expected, before, receipt, names, runtime, host=host
+    )
     if isinstance(plan, Conflict):
         raise ValueError(plan.reason)
     updated = _changed_servers(before, plan)
@@ -441,8 +486,12 @@ def main() -> int:
     args = parser.parse_args()
     if len(args.host) != 1:
         parser.error("Select exactly one host.")
-    if args.runtime_dir is not None and args.operation not in ("install", "adopt"):
-        parser.error("--runtime-dir applies only to install and adopt.")
+    if args.runtime_dir is not None and args.operation not in (
+        "install",
+        "adopt",
+        "upgrade",
+    ):
+        parser.error("--runtime-dir applies only to install, adopt and upgrade.")
     try:
         project = args.dest.expanduser().resolve()
         runtime = (

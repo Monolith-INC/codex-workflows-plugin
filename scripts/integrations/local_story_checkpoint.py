@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 from collections import Counter
 from typing import Any
@@ -17,7 +18,7 @@ from policy.story_readiness import (
     valid_activity,
 )
 
-from .contracts import IntegrationError, WorkItemKind
+from .contracts import WORK_ITEM_ROLES, IntegrationError, WorkItemKind
 from .story_ready import digest, ready_checkpoint_request, safe_inventory, start_request
 
 
@@ -104,6 +105,57 @@ def _common(
     )
 
 
+def _activation(
+    store: Any,
+    request: dict[str, Any],
+    scope: dict[str, Any],
+    item: Any,
+    artifacts: tuple[Any, ...],
+    kind: str,
+) -> None:
+    marker = request["checkpoint"]
+    content = json.loads(marker["content"])
+    origin = content["originId"]
+    active = tuple(a for a in artifacts if a.kind == kind)
+    _check(
+        scope["adapter"] == "local"
+        and request.get("expectedScope") == scope["scope"]
+        and request["operation"] == "commit_checkpoint"
+        and request["to"] == "in_progress"
+        and request["from"] == item.state.value
+        and item.state.value in ("backlog", "ready", "in_progress")
+        and request["ref"] == item.id
+        and request["expectedKind"] == item.kind.value
+        and request["title"] == item.title
+        and request["parent"] == (item.parent_id or "")
+        and request["descriptionRevision"]
+        == "sha256:" + hashlib.sha256(item.description.encode()).hexdigest()
+        and request["evidence"] == []
+        and request["activeKind"] == kind
+        and request.get("activeRevision") == (active[-1].revision if active else None)
+        and marker["title"] == "Tracker activation"
+        and re.fullmatch(r"sha256:[a-f0-9]{64}", marker["revision"]) is not None
+        and content == {"id": item.id, "originId": origin}
+        and isinstance(origin, str)
+        and bool(origin)
+    )
+    if origin != item.id:
+        _, record = store._find_record(origin)
+        child = store._work_item(record)
+        _check(child.state.value == "in_progress")
+        visited = {child.id}
+        while child.id != item.id and child.parent_id is not None:
+            _, parent_record = store._find_record(child.parent_id)
+            parent = store._work_item(parent_record)
+            _check(
+                parent.id not in visited
+                and child.kind in WORK_ITEM_ROLES[parent.kind].child_kinds
+            )
+            visited.add(parent.id)
+            child = parent
+        _check(child.id == item.id)
+
+
 def validate(
     store: Any,
     request: dict[str, Any],
@@ -116,6 +168,13 @@ def validate(
     try:
         if request.get("operation") == "commit_checkpoint":
             marker = request["checkpoint"]
+            from .config import load_config
+            from .story_ready import checkpoint_kinds
+
+            activation = checkpoint_kinds(load_config(store.project_root))["activation"]
+            if marker.get("kind") == activation:
+                _activation(store, request, scope, story, artifacts, activation)
+                return marker, "in_progress"
             proposal = json.loads(marker["content"])["proposal"]
             _check(
                 request

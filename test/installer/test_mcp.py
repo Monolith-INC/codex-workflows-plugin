@@ -126,6 +126,133 @@ class HostMcpTest(unittest.TestCase):
                     set(_servers(project, host)), {ORCHESTRATOR, "third-party"}
                 )
 
+    def test_owned_codex_tool_approvals_preserved_on_verify_and_repeat_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = mcp.CONFIG_PATHS["codex"]
+            self._cli(project, "codex", "install", GATEWAY, ORCHESTRATOR)
+            original = (project / path).read_text()
+            approvals = (
+                "\n[mcp_servers.workflow-integrations.tools.tracker_get_work_item]\n"
+                'approval_mode = "approve"\n'
+                "\n[mcp_servers.workflow-integrations.tools.tracker_search_work_items]\n"
+                'approval_mode = "approve"\n'
+            )
+            _put(project, path, original + approvals)
+            before = _tree(project)
+            stamps = {key: (project / key).stat().st_mtime_ns for key in before}
+            for operation in ("verify", "install"):
+                self._cli(project, "codex", operation, GATEWAY, ORCHESTRATOR)
+                self.assertEqual(_tree(project), before)
+                self.assertEqual(
+                    {key: (project / key).stat().st_mtime_ns for key in before}, stamps
+                )
+            self.assertEqual(
+                _servers(project, "codex")[GATEWAY]["tools"],
+                {
+                    "tracker_get_work_item": {"approval_mode": "approve"},
+                    "tracker_search_work_items": {"approval_mode": "approve"},
+                },
+            )
+            for operation in ("adopt", "repair", "uninstall"):
+                self._cli(project, "codex", operation, GATEWAY, success=False)
+                self.assertEqual(_tree(project), before)
+
+    def test_native_registration_upgrade_preserves_approval_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = mcp.CONFIG_PATHS["codex"]
+            self._cli(project, "codex", "install", GATEWAY, ORCHESTRATOR)
+            original = (project / path).read_text()
+            _put(
+                project,
+                path,
+                original
+                + "\n[mcp_servers.workflow-integrations.tools.tracker_get_work_item]\n"
+                'approval_mode = "approve"\n',
+            )
+            runtime = project / ".upf-tools" / "native-codex-workflows" / "new"
+            install_from_source(ROOT, runtime)
+            self._cli(
+                project,
+                "codex",
+                "upgrade",
+                GATEWAY,
+                ORCHESTRATOR,
+                extra=("--runtime-dir", str(runtime)),
+            )
+            servers = _servers(project, "codex")
+            self.assertEqual(
+                servers[GATEWAY]["tools"],
+                {"tracker_get_work_item": {"approval_mode": "approve"}},
+            )
+            self.assertEqual(
+                servers[ORCHESTRATOR], owned_mcp_servers(runtime, project)[ORCHESTRATOR]
+            )
+            before = _tree(project)
+            self._cli(
+                project,
+                "codex",
+                "upgrade",
+                GATEWAY,
+                ORCHESTRATOR,
+                extra=("--runtime-dir", str(runtime)),
+            )
+            self.assertEqual(_tree(project), before)
+
+    def test_codex_approval_metadata_does_not_hide_registration_drift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            path = mcp.CONFIG_PATHS["codex"]
+            self._cli(project, "codex", "install", GATEWAY)
+            original = (project / path).read_text()
+            approved = original + (
+                "\n[mcp_servers.workflow-integrations.tools.tracker_get_work_item]\n"
+                'approval_mode = "approve"\n'
+            )
+            edits = (
+                approved.replace('command = "python3"', 'command = "changed"'),
+                approved.replace("CODEX_PROJECT_ROOT", "CHANGED_PROJECT_ROOT"),
+                approved.replace(
+                    'approval_mode = "approve"', 'approval_mode = "unknown"'
+                ),
+                approved + "unsupported = true\n",
+            )
+            for edited in edits:
+                with self.subTest(edited=edited):
+                    self.assertNotEqual(edited, approved)
+                    _put(project, path, edited)
+                    before = _tree(project)
+                    for operation in ("verify", "install"):
+                        self._cli(project, "codex", operation, GATEWAY, success=False)
+                        self.assertEqual(_tree(project), before)
+            _put(project, path, approved)
+            receipt = Path(".codex-workflows/mcp-codex.json")
+            original_receipt = (project / receipt).read_text()
+            for servers in ({}, {GATEWAY: str(project)}):
+                _put(project, receipt, json.dumps({"version": 1, "servers": servers}))
+                before = _tree(project)
+                self._cli(project, "codex", "verify", GATEWAY, success=False)
+                self._cli(project, "codex", "install", GATEWAY, success=False)
+                self.assertEqual(_tree(project), before)
+            _put(project, receipt, original_receipt)
+
+    def test_codex_approval_exception_does_not_apply_to_other_hosts(self):
+        for host in ("claude", "cursor"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:
+                project = Path(directory)
+                self._cli(project, host, "install", GATEWAY)
+                path = mcp.CONFIG_PATHS[host]
+                content = json.loads((project / path).read_text())
+                content["mcpServers"][GATEWAY]["tools"] = {
+                    "tracker_get_work_item": {"approval_mode": "approve"}
+                }
+                _put(project, path, json.dumps(content))
+                before = _tree(project)
+                for operation in ("verify", "install"):
+                    self._cli(project, host, operation, GATEWAY, success=False)
+                    self.assertEqual(_tree(project), before)
+
     def test_each_host_adopts_legacy_entries_without_rewriting_config(self):
         for host in HOSTS:
             with self.subTest(host=host), tempfile.TemporaryDirectory() as directory:

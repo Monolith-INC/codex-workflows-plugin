@@ -92,19 +92,46 @@ def required_artifacts_decision(
             )
 
 
+def task_role(child: WorkItem) -> str | None:
+    """Read the native Task role from its leading metadata, not its title."""
+    header = re.match(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", child.description, re.S)
+    fields = (
+        ()
+        if header is None
+        else tuple(
+            line.partition(":")[2].strip()
+            for line in header.group(1).splitlines()
+            if line.partition(":")[0].strip() == "task_role"
+        )
+    )
+    match fields:
+        case ():
+            return "delivery"
+        case ("delivery" | "staging" | "review" | "breakdown",):
+            return fields[0]
+        case _:
+            return None
+
+
 def coverage_decision(
     story_id: str,
     requirements: str,
     children: Sequence[WorkItem],
     coverage: Sequence[tuple[str, str]],
 ) -> PolicyDecision:
-    """Require each named requirement and each exact child task to be covered."""
+    """Require all requirements and delivery Tasks; keep operational Tasks visible."""
     ids = tuple(
         match.group(1)
         for line in requirements.splitlines()
         if (match := _REQUIREMENT.match(line))
     )
     tasks = tuple(child.id for child in children)
+    roles = tuple((child, task_role(child)) for child in children)
+    delivery_tasks = tuple(child.id for child, role in roles if role == "delivery")
+    operational_valid = all(
+        role is not None and (role != "breakdown" or child.state == LogicalState.DONE)
+        for child, role in roles
+    )
     mapped_requirements = tuple(requirement for requirement, _ in coverage)
     mapped_tasks = tuple(task for _, task in coverage)
     match (
@@ -117,13 +144,16 @@ def coverage_decision(
             for child in children
         ),
         set(ids) == set(mapped_requirements),
-        set(tasks) == set(mapped_tasks),
+        bool(delivery_tasks),
+        operational_valid,
+        set(delivery_tasks) == set(mapped_tasks),
     ):
-        case (True, True, True, True, True, True, True):
+        case (True, True, True, True, True, True, True, True, True):
             return PolicyDecision.allow()
         case _:
             return PolicyDecision.deny(
-                "Map every named requirement to the exact Story's child tasks."
+                "Map every named requirement to the exact Story's delivery Tasks. "
+                "Operational Tasks require explicit roles; Breakdown must be Done."
             )
 
 

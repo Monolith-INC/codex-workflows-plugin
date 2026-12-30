@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.5.35
+
+- Promote the qualified native Markdown tracker, exact Story migration, durable checkpoint handling, artifact publication, and guarded active Task completion from dev.1–dev.12.
+
+## 0.5.35-dev.12
+
+- Support guarded completion of an active local Task while requiring its native Definition of Done; preserve exact Backlog reconciliation.
+
+## 0.5.35-dev.11
+
+- Keep native activation scoped to the selected native local provider. Validate exact Task completion under the existing native board lock and Definition of Done policy. Return the stored content on first native artifact publication, as on readback.
+
+## 0.5.35-dev.10
+
+- Initialize the native board installer with the same runtime import root as the gateway. Exercise native guarded activation, failure and lost-ack recovery against the actual owner boundary.
+
+## 0.5.35-dev.9
+
+- Resolve the original Story alias only through a verified native migration receipt and return its canonical continuation reference.
+
+## 0.5.35-dev.8
+
+- Persist native guarded activation with the existing compact grant and checkpoint journal when the selected local provider is CWP. Preserve the native Ready/Start sequence and reject generic activation-receipt publication.
+
+## 0.5.35-dev.7
+
+- Select and upgrade the native local board through CWP, with an explicit migration-bound switch for an active Story. Preserve independent configuration and retire only the old tracker transport. Upgrade exactly owned host MCP registrations without losing Codex tool approval metadata.
+
+## 0.5.35-dev.6
+
+- Add an explicit native Markdown migration preview and digest-approved atomic handover for a single previously started standalone local Story with pending Tasks and a verified completed Breakdown. Preserve original Ready/Start receipts as historical evidence, revalidate their mapped scope with native checkpoint policies, and support exact replay without issuing a new Start.
+
+## 0.5.35-dev.5
+
+- Default new local installer setups to a visible Markdown board; preserve existing tracker choices.
+- Store native Markdown work items with strict, versioned YAML frontmatter using packaged PyYAML and descriptive names from one durable numeric sequence. Preserve legacy record reads, original source and accepted Agile documents.
+- Reuse native guarded Ready/Start/Delivery, keyed create, update, correction and recurrence paths for Markdown; recover interrupted board writes and protect versioned evidence from link edits.
+- Rebind only verified native transport definitions on upgrade. No automatic conversion of a legacy or UPF board.
+
+## 0.5.35-dev.4
+
+- Reuse the compact request-digest grant for configured checkpoint connections that opt in, preserving the complete guarded request on the provider transport.
+
+## 0.5.35-dev.3
+
+- Accept canonical local tracker UUID keys throughout native branch resolution and ticket-flow, preserving existing numeric and prefixed keys.
+
+## 0.5.35-dev.2
+
+- Require exact product requirement coverage by delivery Tasks; recognize explicit native operational Task roles without fabricating requirement links.
+- Preserve exact Story child identity checks and require Breakdown to be Done.
+
+## 0.5.35-dev.1
+
+- Preserve Codex per-tool approval settings when verifying or repeating install for an already-owned registration. Continue rejecting changed launcher definitions and unknown settings.
+
 ## 0.5.34
 
 - Add an opt-in MCP lifecycle command for Codex, Claude Code, and Cursor. Project owners can install, adopt, verify, repair, or uninstall selected registrations without wiring hooks or configuring a tracker or SCM.

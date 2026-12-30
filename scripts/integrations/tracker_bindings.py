@@ -181,7 +181,16 @@ def read_tracker_item(adapter: TrackerAdapter, ref: str) -> WorkItem:
     """Read a single tracker item, including the native Azure relation list."""
     if adapter.config.get("adapter") != "azure_devops":
         item = adapter.get_work_item(ref)
+        native = item.provider_data.get("provider_data", item.provider_data)
+        migration = native.get("migration_source") if isinstance(native, dict) else None
+        source_alias = (
+            migration.get("id")
+            if adapter.config.get("adapter") == "local_tracker"
+            and isinstance(migration, dict)
+            else None
+        )
         aliases = (
+            source_alias,
             item.id,
             item.key,
             item.provider_data.get("identifier"),
