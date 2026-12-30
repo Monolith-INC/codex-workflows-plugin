@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from artifact_reflection import ArtifactContext, CriticProfile
-from policy.story_readiness import inventory_decision
+from policy.story_readiness import inventory_decision, plan_file_inventory
 
 SPEC_REQUIRED_HEADINGS: dict[str, tuple[str, ...]] = {
     "rfc": ("Summary", "Motivation", "Proposal", "Alternatives", "Open Questions"),
@@ -47,15 +47,7 @@ def _spec_rollback_check(text: str, context: ArtifactContext) -> list[str]:
 def _spec_inventory_check(text: str, context: ArtifactContext) -> list[str]:
     if context.artifact_kind != "implementation-plan":
         return []
-    section = re.search(r"(?ms)^## File Inventory[ \t]*\n(.*?)(?=^## |\Z)", text)
-    entries = (
-        re.findall(r"(?m)^- (create|modify|delete): ([^\n]+)$", section[1])
-        if section
-        else []
-    )
-    decision = inventory_decision(
-        tuple((path.strip(), action) for action, path in entries)
-    )
+    decision = inventory_decision(plan_file_inventory(text))
     return (
         [
             "File Inventory must list unique project-relative paths as '- modify: path' (or create/delete)."

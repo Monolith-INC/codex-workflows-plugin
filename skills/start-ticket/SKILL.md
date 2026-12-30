@@ -91,7 +91,8 @@ No new Tasks, separate breakdown approval, or product edits are required for
 reconciling an already approved, completed breakdown. If it was not completed,
 resume the native breakdown rather than claiming completion.
 
-When the project requires a protected Ready checkpoint, call
+When the project requires a protected Ready checkpoint, use the successful
+`tracker_assess_story_planning` result when available. Otherwise call
 `tracker_preview_story_ready` with the selected Story, exact specification
 revisions, file inventory and requirement-to-delivery-Task links. Tasks with an explicit
 leading `task_role: staging`, `review` or `breakdown` metadata entry are operational.

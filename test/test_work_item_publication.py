@@ -33,6 +33,8 @@ class NativePublicationTests(unittest.TestCase):
                         "branchTemplate": "{category}/{key}-{slug}",
                         "tracker": {
                             "adapter": "local_tracker",
+                            "storageFormat": "markdown",
+                            "toolkitExecutable": TOOLKIT,
                             "connection": {
                                 "command": sys.executable,
                                 "args": [
@@ -95,6 +97,16 @@ class NativePublicationTests(unittest.TestCase):
                     + hashlib.sha256(content.encode()).hexdigest(),
                 },
             }
+            requirements = "FR-1: Display the active and completed counts."
+            row["additionalArtifacts"] = [
+                {
+                    "kind": "requirements",
+                    "title": "Named requirements",
+                    "content": requirements,
+                    "revision": "sha256:"
+                    + hashlib.sha256(requirements.encode()).hexdigest(),
+                }
+            ]
             preview = call("tracker_preview_work_item_publication", {"items": [row]})
             self.assertEqual(preview["kind"], "publication-preview")
             self.assertFalse(call("tracker_search_work_items", {"query": ""})["items"])
@@ -120,7 +132,11 @@ class NativePublicationTests(unittest.TestCase):
                 call("tracker_get_work_item", {"ref": ref})["description"],
                 row["description"],
             )
-            self.assertEqual(len(call("tracker_list_artifacts", {"ref": ref})), 1)
+            self.assertEqual(len(call("tracker_list_artifacts", {"ref": ref})), 2)
+            self.assertEqual(
+                call("tracker_assess_story_planning", {"ref": ref})["missing"],
+                ["implementation-plan", "tech-spec"],
+            )
             child = {
                 "ref": "draft:task",
                 "requestKey": "b" * 64,
@@ -191,3 +207,62 @@ class NativePublicationTests(unittest.TestCase):
                     "tracker_preview_work_item_publication",
                     {"items": [{**row, "requestKey": "d" * 64}]},
                 )
+
+            def publish(kind, content):
+                return call(
+                    "tracker_publish_artifact",
+                    {
+                        "ref": ref,
+                        "kind": kind,
+                        "title": kind,
+                        "content": content,
+                        "revision": "sha256:"
+                        + hashlib.sha256(content.encode()).hexdigest(),
+                    },
+                )
+
+            task_id = result["items"][0]["id"]
+            plan = (
+                "## File Inventory\n- modify: lib/counts.dart\n"
+                "## Requirement Coverage\n- FR-1: " + task_id + "\n"
+            )
+            publish("implementation-plan", plan)
+            incomplete = call("tracker_assess_story_planning", {"ref": ref})
+            self.assertEqual(incomplete["kind"], "story-planning-incomplete")
+            self.assertEqual(incomplete["missing"], ["tech-spec"])
+            tech = "# Technical specification"
+            publish("tech-spec", tech)
+            self.assertEqual(
+                call("tracker_assess_story_planning", {"ref": ref})["kind"],
+                "story-planning-incomplete",
+            )
+            plan += (
+                "\n## Planning Inputs\n- requirements: "
+                + row["additionalArtifacts"][0]["revision"]
+                + "\n- tech-spec: sha256:"
+                + hashlib.sha256(tech.encode()).hexdigest()
+                + "\n"
+            )
+            publish("implementation-plan", plan)
+            complete = call("tracker_assess_story_planning", {"ref": ref})
+            self.assertEqual(complete["kind"], "story-planning-complete", complete)
+            self.assertEqual(
+                complete["preview"]["snapshot"]["files"],
+                [{"path": "lib/counts.dart", "action": "modify"}],
+            )
+            self.assertEqual(
+                complete["preview"]["snapshot"]["coverage"],
+                [{"requirement": "FR-1", "task": task_id}],
+            )
+            self.assertEqual(
+                complete, call("tracker_assess_story_planning", {"ref": ref})
+            )
+            self.assertEqual(
+                call("tracker_get_work_item", {"ref": ref})["state"], "backlog"
+            )
+            # A changed requirements artifact invalidates the same planning result.
+            publish("requirements", requirements.replace("active", "remaining"))
+            self.assertEqual(
+                call("tracker_assess_story_planning", {"ref": ref})["kind"],
+                "story-planning-incomplete",
+            )

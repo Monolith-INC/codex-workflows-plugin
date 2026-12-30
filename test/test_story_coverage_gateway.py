@@ -7,12 +7,26 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from scripts.integrations.discovery import mapping_presets
-from scripts.integrations.gateway import handle_call
+from scripts.integrations.gateway import TOOLS, handle_call
 from scripts.integrations.local_tracker import LOCAL_TRACKER_BINDINGS, LocalTrackerStore
 from scripts.integrations.story_ready import ready_checkpoint_request, tracker_identity
 
 
 class StoryCoverageGatewayTests(unittest.TestCase):
+    def test_ready_mcp_schema_preserves_structured_entries(self):
+        schema = next(
+            tool["inputSchema"]
+            for tool in TOOLS
+            if tool["name"] == "tracker_preview_story_ready"
+        )
+        for field, keys in (
+            ("files", {"path", "action"}),
+            ("coverage", {"requirement", "task"}),
+        ):
+            entry = schema["properties"][field]["items"]
+            self.assertEqual(entry["type"], "object")
+            self.assertEqual(set(entry["required"]), keys)
+
     def test_assess_progress_uses_live_tracker_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

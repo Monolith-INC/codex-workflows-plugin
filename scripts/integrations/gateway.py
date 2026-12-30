@@ -301,6 +301,15 @@ TOOLS = [
         },
     },
     {
+        "name": "tracker_assess_story_planning",
+        "description": "Read native planning prerequisites and return a verified Ready preview or the exact missing prerequisites. Does not write or approve.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["ref"],
+            "properties": {"ref": {"type": "string"}},
+        },
+    },
+    {
         "name": "tracker_preview_story_ready",
         "description": "Preview Story Ready prerequisites without changing tracker state.",
         "inputSchema": {
@@ -310,8 +319,31 @@ TOOLS = [
                 "ref": {"type": "string"},
                 "key": {"type": "string"},
                 "revisions": {"type": "object"},
-                "files": {"type": "array"},
-                "coverage": {"type": "array"},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["path", "action"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "action": {
+                                "type": "string",
+                                "enum": ["create", "modify", "delete"],
+                            },
+                        },
+                    },
+                },
+                "coverage": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["requirement", "task"],
+                        "properties": {
+                            "requirement": {"type": "string"},
+                            "task": {"type": "string"},
+                        },
+                    },
+                },
             },
         },
     },
@@ -775,6 +807,10 @@ def handle_call(
                         "invalid_arguments",
                         "The Ready snapshot is incomplete or invalid.",
                     ) from error
+            case "tracker_assess_story_planning":
+                from scripts.integrations.story_ready import assess_story_planning
+
+                return assess_story_planning(tracker, config, args["ref"])
             case "tracker_preview_story_ready":
                 from scripts.integrations.story_ready import preview_story_ready
 

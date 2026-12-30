@@ -18,6 +18,26 @@ an explicit File Inventory of project-relative paths with create, modify, or
 delete actions. Preserve the existing plan and its task mapping; refine the
 same file rather than creating another plan.
 
+For Story implementation planning, use the existing registered named requirements
+and exact delivery Task IDs. Prepare or reuse the technical specification
+(`tech-spec`) before refining the plan. Preserve requirements written by their
+native author; do not derive or rewrite product requirements from existing Tasks.
+In the refined plan include `## Planning Inputs` with `- requirements: sha256:...`
+and `- tech-spec: sha256:...` using the exact verified revisions.
+Include `## Requirement Coverage`, with one line
+`- FR-1: TASK-0002` for each exact requirement/Task pair (repeat the requirement
+for multiple related delivery Tasks). Use the actual identifiers. Operational
+Tasks are excluded from this mapping.
+
+After reviewing, publishing and reading back both specifications and the plan,
+call `tracker_assess_story_planning` with the exact Story ID. If incomplete,
+resolve the reported missing inputs or evidence and retry. A missing requirements
+artifact requires the approved requirements author's output: register its exact
+bytes as `requirements`, with SHA-256 revision, through the native tracker
+publication workflow. Do not fabricate requirements or recreate the Story.
+A successful result contains the native Ready preview, not a Ready approval.
+Return that result to the caller. Do not start implementation.
+
 ## Publish and verify
 
 1. When the critic returns `mode: publication_required`, review has succeeded

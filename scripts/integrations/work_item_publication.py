@@ -11,6 +11,8 @@ import json
 import re
 from typing import Any
 
+from policy.story_readiness import requirement_ids
+
 from .contracts import WORK_ITEM_ROLES, IntegrationError, WorkItem, WorkItemKind
 from .markdown_record import parse_header
 from .markdown_tracker import complete, split_frontmatter
@@ -87,6 +89,7 @@ def _rows(raw: Any) -> tuple[dict[str, Any], ...]:
                 "parent",
                 "parentId",
                 "artifact",
+                "additionalArtifacts",
             }
             or not all(_text(row.get(key)) for key in ("ref", "title", "description"))
             or not isinstance(row.get("requestKey"), str)
@@ -120,17 +123,30 @@ def _rows(raw: Any) -> tuple[dict[str, Any], ...]:
             raise invalid("The selected parent kind cannot contain this work item.")
         if row["kind"] == "task" and parent is None and parent_id is None:
             raise invalid("A Task requires its native parent.")
-        artifact = row.get("artifact")
-        if artifact is not None and (
+        additional = row.get("additionalArtifacts", [])
+        if not isinstance(additional, list) or len(additional) > 16:
+            raise invalid("Supply a bounded list of additional artifacts.")
+        artifacts = _artifacts(row)
+        if any(
             not isinstance(artifact, dict)
             or set(artifact) != {"kind", "title", "content", "revision"}
             or not all(_text(artifact.get(key)) for key in artifact)
             or artifact["revision"]
             != "sha256:" + hashlib.sha256(artifact["content"].encode()).hexdigest()
+            for artifact in artifacts
         ):
             raise invalid(
                 "The artifact must contain its exact content and SHA-256 revision."
             )
+        if len({(a["kind"], a["title"]) for a in artifacts}) != len(artifacts):
+            raise invalid("Supply unique artifact kinds and titles per work item.")
+        for artifact in artifacts:
+            if artifact["kind"] == "requirements":
+                ids = requirement_ids(artifact["content"])
+                if not ids or len(ids) != len(set(ids)):
+                    raise invalid(
+                        "Named requirements must use unique leading requirement IDs."
+                    )
         seen[row["ref"]] = row["kind"]
         keys.add(row["requestKey"])
         titles.add(row["title"].strip().casefold())
@@ -182,10 +198,12 @@ def _duplicates(tracker: Any, row: dict[str, Any], expected: WorkItem | None) ->
         seen.add(cursor)
 
 
-def _artifact_present(tracker: Any, item: WorkItem, row: dict[str, Any]) -> bool:
-    artifact = row.get("artifact")
-    if artifact is None:
-        return True
+def _artifacts(row: dict[str, Any]) -> tuple[Any, ...]:
+    first = row.get("artifact")
+    return (*(() if first is None else (first,)), *row.get("additionalArtifacts", []))
+
+
+def _artifact_present(tracker: Any, item: WorkItem, artifact: dict[str, Any]) -> bool:
     matching = tuple(
         value
         for value in tracker.list_artifacts(item.id, artifact["kind"])
@@ -238,7 +256,8 @@ def publication(
         item = _existing(tracker, row, parent_id) if parent_known else None
         _duplicates(tracker, row, item)
         if item is not None:
-            _artifact_present(tracker, item, row)
+            for artifact in _artifacts(row):
+                _artifact_present(tracker, item, artifact)
             parents[row["ref"]] = item
     if approved is None:
         return {
@@ -254,6 +273,19 @@ def publication(
                     "descriptionRevision": "sha256:"
                     + hashlib.sha256(row["description"].encode()).hexdigest(),
                     "artifactRevision": (row.get("artifact") or {}).get("revision"),
+                    **(
+                        {
+                            "additionalArtifacts": [
+                                {
+                                    key: artifact[key]
+                                    for key in ("kind", "title", "revision")
+                                }
+                                for artifact in row["additionalArtifacts"]
+                            ]
+                        }
+                        if row.get("additionalArtifacts")
+                        else {}
+                    ),
                     "state": row["state"],
                 }
                 for row in rows
@@ -276,17 +308,17 @@ def publication(
         item = tracker.get_work_item(item.id)
         if not _identity(item, row, parent_id):
             raise conflict("Tracker read-back does not match the approved item.")
-        if not _artifact_present(tracker, item, row):
-            artifact = row["artifact"]
-            tracker.publish_artifact(
-                item.id,
-                artifact["kind"],
-                artifact["title"],
-                artifact["content"],
-                artifact["revision"],
-            )
-        if not _artifact_present(tracker, item, row):
-            raise conflict("Tracker artifact read-back could not be verified.")
+        for artifact in _artifacts(row):
+            if not _artifact_present(tracker, item, artifact):
+                tracker.publish_artifact(
+                    item.id,
+                    artifact["kind"],
+                    artifact["title"],
+                    artifact["content"],
+                    artifact["revision"],
+                )
+            if not _artifact_present(tracker, item, artifact):
+                raise conflict("Tracker artifact read-back could not be verified.")
         if row["state"] == "done" and item.state.value != "done":
             tracker.transition_work_item(
                 item.id,

@@ -13,9 +13,13 @@ from typing import Any
 
 from policy.story_readiness import (
     DEFAULT_CHECKPOINT_KINDS,
+    REQUIRED_SPEC_KINDS,
     artifact_content,
     coverage_decision,
     inventory_decision,
+    plan_file_inventory,
+    plan_input_revisions,
+    plan_requirement_coverage,
     ready_prerequisites_decision,
     required_artifacts_decision,
     valid_activity,
@@ -168,10 +172,7 @@ def preview_story_ready(
         not isinstance(ref, str)
         or not ref
         or not isinstance(revisions, dict)
-        or not all(
-            isinstance(revisions.get(kind), str)
-            for kind in ("requirements", "implementation-plan", "tech-spec")
-        )
+        or not all(isinstance(revisions.get(kind), str) for kind in REQUIRED_SPEC_KINDS)
     ):
         raise IntegrationError(
             "invalid_arguments", "Supply the exact Story and specification revisions."
@@ -228,7 +229,7 @@ def preview_story_ready(
                 "revision": artifact.revision,
                 "content": artifact_content(artifact),
             }
-            for kind in ("requirements", "implementation-plan", "tech-spec")
+            for kind in REQUIRED_SPEC_KINDS
             for artifact in artifacts
             if artifact.kind == kind and artifact.revision == revisions[kind]
         ],
@@ -255,6 +256,73 @@ def preview_story_ready(
         "kind": "story-ready-preview",
         "approvalDigest": digest(snapshot),
         "snapshot": snapshot,
+    }
+
+
+def assess_story_planning(adapter: Any, config: Any, ref: str) -> dict[str, Any]:
+    """Return the native Ready preview only after all planning inputs verify.
+
+    The latest native revisions are read from the same Story. The existing
+    readiness policy remains the single authority; no Ready/Start write occurs.
+    """
+    story = read_tracker_item(adapter, ref)
+    if story.id != ref:
+        raise IntegrationError("story_changed", "Use the exact existing Story ID.")
+    artifacts = tuple(adapter.list_artifacts(story.id))
+    latest = {
+        kind: next((item for item in reversed(artifacts) if item.kind == kind), None)
+        for kind in REQUIRED_SPEC_KINDS
+    }
+    revisions = {
+        kind: item.revision for kind, item in latest.items() if item is not None
+    }
+    missing = [kind for kind, item in latest.items() if item is None]
+    pending = {
+        "kind": "story-planning-incomplete",
+        "id": story.id,
+        "revisions": revisions,
+        "missing": missing,
+    }
+    if missing:
+        return {
+            **pending,
+            "reason": "Prepare and register the missing exact specifications.",
+        }
+    plan = latest["implementation-plan"]
+    content = (artifact_content(plan) or "") if plan is not None else ""
+    if plan_input_revisions(content) != {
+        kind: revisions[kind] for kind in ("requirements", "tech-spec")
+    }:
+        return {
+            **pending,
+            "reason": "Refine the same plan against the exact current requirements and technical specification revisions in Planning Inputs.",
+        }
+    files = [
+        {"path": path, "action": action}
+        for path, action in plan_file_inventory(content)
+    ]
+    coverage = [
+        {"requirement": requirement, "task": task}
+        for requirement, task in plan_requirement_coverage(content)
+    ]
+    try:
+        preview = preview_story_ready(
+            adapter,
+            config,
+            {
+                "ref": story.id,
+                "revisions": revisions,
+                "files": files,
+                "coverage": coverage,
+            },
+        )
+    except IntegrationError as error:
+        return {**pending, "reason": str(error), "code": error.code}
+    return {
+        "kind": "story-planning-complete",
+        "id": story.id,
+        "revisions": revisions,
+        "preview": preview,
     }
 
 
@@ -995,8 +1063,7 @@ def commit_ready_input(
             submitted = {
                 "ref": story.id,
                 "revisions": {
-                    kind: args["revisions"][kind]
-                    for kind in ("requirements", "implementation-plan", "tech-spec")
+                    kind: args["revisions"][kind] for kind in REQUIRED_SPEC_KINDS
                 },
                 "files": [
                     {"path": p, "action": a}
