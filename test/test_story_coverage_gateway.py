@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from scripts.integrations.contracts import IntegrationError
 from scripts.integrations.discovery import mapping_presets
 from scripts.integrations.gateway import TOOLS, handle_call
 from scripts.integrations.local_tracker import LOCAL_TRACKER_BINDINGS, LocalTrackerStore
@@ -38,6 +39,7 @@ class StoryCoverageGatewayTests(unittest.TestCase):
             store = LocalTrackerStore(tracker)
             story = store.create_work_item("user_story", "Story", "Criteria")
             store.transition_work_item(story.id, "in_progress")
+            task = store.create_work_item("task", "Delivery Task", "Criteria", story.id)
             config = root / ".codex-workflows" / "integrations.json"
             config.parent.mkdir()
             config.write_text(
@@ -88,11 +90,15 @@ class StoryCoverageGatewayTests(unittest.TestCase):
                 content,
                 revision,
             )
+            with self.assertRaisesRegex(IntegrationError, "unfinished Story Tasks"):
+                handle_call("tracker_assess_story_progress", request, project_root=root)
+            store.transition_work_item(task.id, "in_progress")
+            store.transition_work_item(task.id, "done")
             self.assertEqual(
                 handle_call(
                     "tracker_assess_story_progress", request, project_root=root
                 )["next"],
-                "review-story-postflight",
+                "review-story-preflight",
             )
             content = json.dumps(
                 {

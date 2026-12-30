@@ -38,20 +38,40 @@ approval or create a new plan. If native recovery cannot verify Start, use
    Activate the selected Task through the native activation workflow and
    verify its current state before work.
 4. Record actual work and verification on the same Task. On the local
-   Markdown board preserve the YAML identity and original description;
-   fill Result, Work, Verification and the Task's Definition of Done with
-   real evidence. Mark Done through the native tracker transition only when
+   Markdown board, read the native Task's provider `boardPath` under the
+   configured board root. Edit only the visible Markdown body: Result,
+   Work, Verification, Original Description and the Task's Definition of Done.
+   Preserve the YAML identity and exact approved description. Do not use
+   `tracker_update_work_item` to store completion evidence in description
+   metadata. If that happened, restore the exact original from the native
+   pre-update read and repair the visible checklist before retrying Done. Mark Done through the native tracker transition only when
    its checks and Definition of Done pass; read back the original Task state.
    On failure, retain the Task and explain the reason with exact references.
    Resolve or retry the same Task rather than opening a different one.
 5. After all delivery and staging Tasks have completed, run the plan's
-   required final checks against the exact current changes. Preserve test
-   evidence, exceptions and unresolved limits. Do not report implementation
-   verification as passed while delivery work is incomplete. Use the native
-   review workflow, with preflight for a local branch before a pull request
-   and postflight only for a verified open pull request. Respect the project's
-   separate publication and delivery authorization; never open a pull
-   request to satisfy a review prerequisite without that authorization.
+   required final checks against the exact current changes. Use native
+   `commit-prep` and project branch/inventory safeguards to prepare the local
+   commit of approved code and tests **before whole-branch preflight**.
+   Confirm no approved changed or new file was omitted and no unrelated file
+   was included. A tracked diff hash is not evidence of untracked new tests.
+   Publish the `implementation-verification` artifact using the native
+   gateway with JSON `id`, exact checked commit `revision`, `result`, actual
+   checks and limitations. Use the SHA-256 of the exact content as artifact
+   revision. Refer to the previous revision in `supersedes` when replacing
+   it. Read back the publication and call `tracker_resume_story` with the
+   exact current Git HEAD. Report passing checks separately from requirement
+   acceptance; do not publish passing verification for unfinished work.
+6. Follow the native review handoff: preflight on the complete local branch
+   at the verified commit. Postflight is a separate native review against
+   an explicitly verified open pull request, not a prerequisite for local
+   verification. The Review Toolkit owns its review. Return the actual
+   verdict and exact review evidence; publish `requirements-review` on
+   the same Story only with actual acceptance, using `id`, exact Git
+   `revision`, `verification` artifact revision and `decision`.
+   Keep incomplete or inconclusive acceptance explicit. Reconcile the
+   review Task with actual evidence; do not substitute a successful
+   worker acknowledgement for acceptance. Respect separate delivery and
+   publication authorization; never open a PR just to satisfy review.
 
 ## Small edits without a ticket
 

@@ -287,9 +287,10 @@ class DeliveryPolicyTests(unittest.TestCase):
 
     def test_progress_uses_current_verified_review(self):
         class Adapter:
-            def __init__(self, rows):
+            def __init__(self, rows, children):
                 self.config = {"adapter": "local_tracker"}
                 self.rows = rows
+                self.children = children
 
             def get_work_item(self, ref):
                 return WorkItem(
@@ -299,11 +300,40 @@ class DeliveryPolicyTests(unittest.TestCase):
             def list_artifacts(self, ref):
                 return self.rows
 
-        def assess(rows, head="a" * 40):
-            return assess_story_progress(Adapter(rows), "S-1", head)
+            def list_children(self, _ref):
+                return self.children
+
+        done_task = WorkItem(
+            "T-1",
+            "T-1",
+            "Task",
+            WorkItemKind.TASK,
+            LogicalState.DONE,
+            parent_id="S-1",
+        )
+        review_task = WorkItem(
+            "T-2",
+            "T-2",
+            "Review",
+            WorkItemKind.TASK,
+            LogicalState.BACKLOG,
+            description="---\ntask_role: review\n---\nReview",
+            parent_id="S-1",
+        )
+
+        def assess(rows, head="a" * 40, children=(done_task, review_task)):
+            return assess_story_progress(Adapter(rows, children), "S-1", head)
 
         self.assertEqual(assess(())["next"], "implement-work")
-        self.assertEqual(assess((self.tested,))["next"], "review-story-postflight")
+        with self.assertRaisesRegex(IntegrationError, "unfinished Story Tasks"):
+            assess(
+                (self.tested,),
+                children=(
+                    replace(done_task, state=LogicalState.IN_PROGRESS),
+                    review_task,
+                ),
+            )
+        self.assertEqual(assess((self.tested,))["next"], "review-story-preflight")
         self.assertEqual(assess((self.tested, self.review))["next"], "delivery")
         with self.assertRaises(IntegrationError):
             assess((self.tested, self.review), "b" * 40)
