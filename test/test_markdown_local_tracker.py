@@ -205,7 +205,12 @@ class MarkdownGatewayTests(unittest.TestCase):
                 {
                     "kind": "task",
                     "title": "Breakdown",
-                    "description": "Verified work",
+                    "description": (
+                        "---\ntype: ticket\nwork_item_type: Task\n"
+                        f'parent_id: "{key}"\n'
+                        "task_role: breakdown\n---\n\n# Breakdown\n\n"
+                        "Record completion of Story breakdown. State: Done.\n"
+                    ),
                     "parentRef": key,
                 },
                 project_root=root,
@@ -253,6 +258,12 @@ class MarkdownGatewayTests(unittest.TestCase):
                 ],
                 "done",
             )
+            recovered_breakdown = handle_call(
+                "tracker_get_work_item", {"ref": task["id"]}, project_root=root
+            )
+            self.assertEqual(recovered_breakdown["state"], "done")
+            self.assertEqual(recovered_breakdown["parent_id"], key)
+            self.assertEqual(recovered_breakdown["description"], task["description"])
             active = handle_call(
                 "tracker_create_work_item",
                 {

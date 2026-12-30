@@ -16,6 +16,11 @@ Show active and completed counts from the complete task list.
 
 Deliver the counts, then verify the existing list interactions.
 
+## File Inventory
+
+- modify: lib/task_list.dart
+- create: test/task_list_test.dart
+
 ## Validation
 
 Run the widget tests for the full list.
@@ -88,6 +93,21 @@ class WriteSpecHandoffTests(unittest.TestCase):
                 output = invoke(draft)["output"]
                 self.assertEqual(output["mode"], "instructions")
                 self.assertNotIn("next_action", output)
-        rejected = invoke(PLAN.replace("## Milestones", "## Deliverables"))
-        self.assertEqual(rejected["status"], "failed")
-        self.assertNotIn("next_action", rejected.get("output", {}))
+        for heading in ("Milestones", "File Inventory"):
+            with self.subTest(heading=heading):
+                rejected = invoke(PLAN.replace("## " + heading, "## Other"))
+                self.assertEqual(rejected["status"], "failed")
+                self.assertNotIn("next_action", rejected.get("output", {}))
+
+    def test_inventory_must_be_nonempty_unique_and_project_relative(self):
+        for invalid in (
+            "No files identified.",
+            "- modify: ../outside",
+            "- modify: lib/task_list.dart\n- delete: lib/task_list.dart",
+        ):
+            with self.subTest(inventory=invalid):
+                bad = PLAN.replace(
+                    "- modify: lib/task_list.dart\n- create: test/task_list_test.dart",
+                    invalid,
+                )
+                self.assertEqual(invoke(bad)["status"], "failed")

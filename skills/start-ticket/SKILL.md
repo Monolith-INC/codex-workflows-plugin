@@ -68,6 +68,29 @@ and return the verified tracker state and specification artifact plan.
 
 If required specifications are missing, invoke write-spec and publish resulting artifacts through the integration gateway before implementation writes.
 
+When resuming a published Story for a protected Ready checkpoint, prepare its
+missing prerequisites before previewing Ready. Inspect the existing plan and
+the repository; if the File Inventory is absent or incomplete, refine that
+same plan through write-spec and publish/read back its new exact revision.
+Do not recreate the Story or Tasks, or treat a previously published plan as
+immutable when it lacks required planning information.
+
+If its child Task with explicit `task_role: breakdown` is not Done, first verify
+that breakdown really completed: the existing child Tasks are linked to this
+Story and the saved plan accounts for them. For a managed local Markdown Task,
+use the verified tracker record's `boardPath` under the configured tracker root
+to record those actual results and verification in its visible body and complete
+its local Definition of Done. Preserve the YAML identity and original approved
+description; do not mark evidence complete that has not been verified. Then
+for a Backlog Breakdown call `tracker_transition_work_item` for that same
+Task with state `done`, `expectedState: backlog` and `expectedTask` containing
+the exact tracker
+parent, title and description. Read back Done and the original parent; if the
+guard rejects, resolve the actual missing evidence and retry, never bypass it.
+No new Tasks, separate breakdown approval, or product edits are required for
+reconciling an already approved, completed breakdown. If it was not completed,
+resume the native breakdown rather than claiming completion.
+
 When the project requires a protected Ready checkpoint, call
 `tracker_preview_story_ready` with the selected Story, exact specification
 revisions, file inventory and requirement-to-delivery-Task links. Tasks with an explicit

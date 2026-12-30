@@ -13,6 +13,11 @@ Use the work-item description, requirements, and implementation context supplied
 Pass prior critic history explicitly between attempts. The orchestrator keeps
 retry/reflection state in memory for the invocation.
 
+For an implementation plan, inspect the actual codebase before review. Provide
+an explicit File Inventory of project-relative paths with create, modify, or
+delete actions. Preserve the existing plan and its task mapping; refine the
+same file rather than creating another plan.
+
 ## Publish and verify
 
 1. When the critic returns `mode: publication_required`, review has succeeded
