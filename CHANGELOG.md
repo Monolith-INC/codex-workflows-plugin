@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.37
+
+- Scope native publication duplicate title checks to the actual work-item parent, allowing standard operational Tasks under different Stories without weakening duplicate detection within a Story.
+
 ## 0.5.36
 
 - Publish an approved work-item batch through the native tracker with exact read-back and replay protection.
