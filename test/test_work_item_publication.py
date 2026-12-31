@@ -15,6 +15,36 @@ from scripts.integrations.local_tracker import LOCAL_TRACKER_BINDINGS
 TOOLKIT = os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")
 
 
+class PublicationScopeTests(unittest.TestCase):
+    def test_same_title_allowed_under_different_draft_parents(self):
+        from scripts.integrations.work_item_publication import _rows
+
+        stories = [
+            {
+                "ref": f"story:{i}",
+                "requestKey": str(i) * 64,
+                "kind": "user_story",
+                "title": f"Story {i}",
+                "description": "Story",
+            }
+            for i in (1, 2)
+        ]
+        tasks = [
+            {
+                "ref": f"staging:{i}",
+                "requestKey": str(i + 2) * 64,
+                "kind": "task",
+                "title": "Staging",
+                "description": "Prepare the Story.",
+                "parent": f"story:{i}",
+            }
+            for i in (1, 2)
+        ]
+        self.assertEqual(len(_rows([*stories, *tasks])), 4)
+        with self.assertRaises(IntegrationError):
+            _rows([*stories, tasks[0], {**tasks[1], "parent": "story:1"}])
+
+
 @unittest.skipUnless(Path(TOOLKIT).is_file(), "Set native Agile Toolkit executable")
 class NativePublicationTests(unittest.TestCase):
     def test_native_preview_commit_and_retry(self):
@@ -206,6 +236,72 @@ class NativePublicationTests(unittest.TestCase):
                 call(
                     "tracker_preview_work_item_publication",
                     {"items": [{**row, "requestKey": "d" * 64}]},
+                )
+
+            # Multiple Stories legitimately have equally named operational Tasks.
+            # The native gateway must scope duplicates to the actual parent,
+            # including when a new draft parent is not yet published.
+            batch = [
+                {
+                    "ref": "draft:second-story",
+                    "requestKey": "e" * 64,
+                    "kind": "user_story",
+                    "title": "Show overdue tasks",
+                    "description": "# Show overdue tasks",
+                },
+                {
+                    **breakdown,
+                    "ref": "draft:second-breakdown",
+                    "requestKey": "f" * 64,
+                    "parent": "draft:second-story",
+                },
+                {
+                    **child,
+                    "ref": "draft:second-test",
+                    "requestKey": "1" * 64,
+                    "parent": "draft:second-story",
+                },
+            ]
+            for task in batch[1:]:
+                task.pop("parentId")
+            second_preview = call(
+                "tracker_preview_work_item_publication", {"items": batch}
+            )
+            second_args = {
+                "items": batch,
+                "approvalDigest": second_preview["approvalDigest"],
+            }
+            second_receipt = call("tracker_commit_work_item_publication", second_args)
+            self.assertEqual(
+                second_receipt,
+                call("tracker_commit_work_item_publication", second_args),
+            )
+            second_story = second_receipt["items"][0]["id"]
+            other_children = call("tracker_list_children", {"ref": second_story})
+            self.assertEqual(
+                {item["title"] for item in other_children},
+                {"Breakdown", "Test task counts"},
+            )
+            self.assertEqual(len(call("tracker_list_children", {"ref": ref})), 2)
+            with self.assertRaises(IntegrationError):
+                call(
+                    "tracker_preview_work_item_publication",
+                    {"items": [{**child, "requestKey": "2" * 64}]},
+                )
+            with self.assertRaises(IntegrationError):
+                call(
+                    "tracker_preview_work_item_publication",
+                    {
+                        "items": [
+                            batch[0],
+                            batch[1],
+                            {
+                                **batch[1],
+                                "ref": "draft:duplicate",
+                                "requestKey": "3" * 64,
+                            },
+                        ]
+                    },
                 )
 
             def publish(kind, content):

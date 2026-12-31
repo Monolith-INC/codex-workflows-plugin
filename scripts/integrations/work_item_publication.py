@@ -74,7 +74,7 @@ def _rows(raw: Any) -> tuple[dict[str, Any], ...]:
         raise invalid("Supply a nonempty, bounded list of final work items.")
     seen: dict[str, str] = {}
     keys: set[str] = set()
-    titles: set[str] = set()
+    titles: set[tuple[str | None, str | None, str]] = set()
     result = []
     for row in raw:
         if (
@@ -96,11 +96,10 @@ def _rows(raw: Any) -> tuple[dict[str, Any], ...]:
             or not re.fullmatch(r"[a-f0-9]{64}", row["requestKey"])
             or row["ref"] in seen
             or row["requestKey"] in keys
-            or row["title"].strip().casefold() in titles
             or row.get("kind") not in {kind.value for kind in WorkItemKind}
         ):
             raise invalid(
-                "Supply distinct draft refs, creation keys, titles, kinds and final descriptions."
+                "Supply distinct draft refs and creation keys, with titles, kinds and final descriptions."
             )
         parent = row.get("parent")
         parent_id = row.get("parentId")
@@ -121,6 +120,9 @@ def _rows(raw: Any) -> tuple[dict[str, Any], ...]:
             not in WORK_ITEM_ROLES[WorkItemKind(seen[parent])].child_kinds
         ):
             raise invalid("The selected parent kind cannot contain this work item.")
+        title_scope = (parent, parent_id, row["title"].strip().casefold())
+        if title_scope in titles:
+            raise invalid("Supply distinct titles within the same work-item parent.")
         if row["kind"] == "task" and parent is None and parent_id is None:
             raise invalid("A Task requires its native parent.")
         additional = row.get("additionalArtifacts", [])
@@ -149,7 +151,7 @@ def _rows(raw: Any) -> tuple[dict[str, Any], ...]:
                     )
         seen[row["ref"]] = row["kind"]
         keys.add(row["requestKey"])
-        titles.add(row["title"].strip().casefold())
+        titles.add(title_scope)
         result.append({**row, "state": _desired_state(row)})
     return tuple(result)
 
@@ -177,15 +179,19 @@ def _existing(tracker: Any, row: dict[str, Any], parent: str | None) -> WorkItem
     return item
 
 
-def _duplicates(tracker: Any, row: dict[str, Any], expected: WorkItem | None) -> None:
+def _duplicates(
+    tracker: Any, row: dict[str, Any], parent: str | None, expected: WorkItem | None
+) -> None:
     cursor: str | None = None
     seen: set[str] = set()
     while True:
         page = tracker.search_work_items(row["title"], cursor)
         for item in page["items"]:
             # Adapter pages contain normalized dictionaries.
-            if item["title"].strip().casefold() == row["title"].strip().casefold() and (
-                expected is None or item["id"] != expected.id
+            if (
+                item["title"].strip().casefold() == row["title"].strip().casefold()
+                and (item["parent_id"] or None) == parent
+                and (expected is None or item["id"] != expected.id)
             ):
                 raise conflict(
                     "A possible duplicate already exists; reconcile the existing work item."
@@ -254,7 +260,8 @@ def publication(
         parent_known = parent is None or parent in parents
         parent_id = _parent(tracker, row, parents) if parent_known else None
         item = _existing(tracker, row, parent_id) if parent_known else None
-        _duplicates(tracker, row, item)
+        if parent_known:
+            _duplicates(tracker, row, parent_id, item)
         if item is not None:
             for artifact in _artifacts(row):
                 _artifact_present(tracker, item, artifact)
@@ -296,7 +303,7 @@ def publication(
     for row in rows:
         parent_id = _parent(tracker, row, parents)
         item = _existing(tracker, row, parent_id)
-        _duplicates(tracker, row, item)
+        _duplicates(tracker, row, parent_id, item)
         if item is None:
             item = tracker.create_work_item(
                 row["kind"],
