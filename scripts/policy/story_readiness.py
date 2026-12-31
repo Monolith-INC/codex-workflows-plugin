@@ -8,7 +8,14 @@ import re
 from collections.abc import Sequence
 from hashlib import sha256
 
-from integrations.contracts import ArtifactRef, LogicalState, WorkItem, WorkItemKind
+from integrations.contracts import (
+    ArtifactRef,
+    IntegrationError,
+    LogicalState,
+    WorkItem,
+    WorkItemKind,
+)
+from integrations.markdown_record import parse_header
 from policy.events import PolicyDecision
 
 _REQUIREMENT = re.compile(r"^\s*(?:[-*]\s+)?([A-Z][A-Z0-9-]+-[0-9]+)\s*:")
@@ -142,20 +149,18 @@ def required_artifacts_decision(
 def task_role(child: WorkItem) -> str | None:
     """Read the native Task role from its leading metadata, not its title."""
     header = re.match(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", child.description, re.S)
-    fields = (
-        ()
-        if header is None
-        else tuple(
-            line.partition(":")[2].strip()
-            for line in header.group(1).splitlines()
-            if line.partition(":")[0].strip() == "task_role"
+    if header is None:
+        return (
+            None if child.description.startswith(("---\n", "---\r\n")) else "delivery"
         )
-    )
-    match fields:
-        case ():
-            return "delivery"
-        case ("delivery" | "staging" | "review" | "breakdown",):
-            return fields[0]
+    try:
+        metadata = parse_header(header.group(1))
+    except IntegrationError:
+        return None
+    role = metadata.get("task_role", "delivery")
+    match role:
+        case "delivery" | "staging" | "review" | "breakdown":
+            return role
         case _:
             return None
 

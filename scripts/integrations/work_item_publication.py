@@ -15,7 +15,7 @@ from policy.story_readiness import requirement_ids
 
 from .contracts import WORK_ITEM_ROLES, IntegrationError, WorkItem, WorkItemKind
 from .markdown_record import parse_header
-from .markdown_tracker import complete, split_frontmatter
+from .markdown_tracker import native_breakdown_document, split_frontmatter
 
 
 def digest(value: Any) -> str:
@@ -55,16 +55,11 @@ def _desired_state(row: dict[str, Any]) -> str:
     header, body = split_frontmatter(description)
     if parse_header(header).get("task_role") != "breakdown":
         return "backlog"
-    # A Breakdown output is complete only with its native explicit state and
-    # visible checked Definition of Done. The tracker still enforces Done.
-    lines = body.splitlines()
-    if (
-        any(re.match(r"^\s*(?:`{3,}|~{3,})", line) for line in lines)
-        or [line for line in lines if line.startswith("State:")] != ["State: Done"]
-        or not complete(body)
-    ):
+    # Native ABT checks are accepted only if the managed view can carry a
+    # verified checked DoD without fabricating completion evidence.
+    if native_breakdown_document(description) is None:
         raise invalid(
-            "Finish the native Breakdown Task and its visible Definition of Done before publishing."
+            "Finish the native Breakdown Task: mark its current State Done and check every current acceptance or Definition of Done item before publishing."
         )
     return "done"
 

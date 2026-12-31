@@ -25,6 +25,110 @@ SECTION = re.compile(r"(?m)^## ([^\n]+)\n")
 TASK = re.compile(r"(?m)^([ \t]*)(?:[-+*]|[0-9]{1,9}[.)])[ \t]+([^\n]*)$")
 
 
+# ABT preserves the raw draft in Original Description; it is never current
+# completion evidence. The native Task's checked ACs are its completion checks.
+ORIGINAL = re.compile(
+    r"(?im)^## (?:📄 )?(?:Original Description|Descrição Original)\s*$"
+)
+ACCEPTANCE = re.compile(
+    r"(?im)^## (?:✅ )?(?:Acceptance Criteria|Critérios de Aceite)\s*$"
+)
+
+
+def native_current(document: str) -> tuple[str, str, str, str]:
+    header, body = split_frontmatter(document)
+    history = ORIGINAL.search(body)
+    current = body[: history.start()] if history else body
+    archived = body[history.start() :] if history else ""
+    visible = NON_CONTENT.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), current)
+    return header, current, archived, visible
+
+
+def native_checklist(visible: str) -> str | None:
+    sections = tuple(ACCEPTANCE.finditer(visible))
+    if len(sections) != 1:
+        return None
+    rest = visible[sections[0].end() :]
+    end = SECTION.search(rest)
+    checklist = (rest[: end.start()] if end else rest).strip()
+    items = tuple(TASK.finditer(checklist))
+    if not items or any(
+        not re.match(r"\[[ xX]\][ \t]+\S", item[2]) or "@TODO" in item[2]
+        for item in items
+    ):
+        return None
+    return checklist
+
+
+def native_reviewed_document(document: str) -> str:
+    """Retain the native approved body and copy exact existing AC checks into
+    the managed view only when a current DoD is missing. Never mark a check."""
+    if not document.startswith(("---\n", "---\r\n")):
+        return document
+    header, current, archived, visible = native_current(document)
+    metadata = parse_header(header)
+    if metadata.get("type") != "ticket" or metadata.get("work_item_type") not in (
+        "Task",
+        "User Story",
+    ):
+        return document
+    if not archived or re.search(r"(?m)^## Definition of Done\s*$", visible):
+        return document
+    checklist = native_checklist(visible)
+    if checklist is None:
+        return document
+    return (
+        "---\n"
+        + header
+        + "\n---\n"
+        + current.rstrip()
+        + "\n\n## Definition of Done\n\n"
+        + checklist
+        + "\n\n"
+        + archived
+    )
+
+
+def native_breakdown_document(document: str) -> str | None:
+    """Accept only verified current completed Breakdown evidence."""
+    if not document.startswith(("---\n", "---\r\n")):
+        return None
+    header, _, _, visible = native_current(document)
+    if parse_header(header).get("task_role") != "breakdown":
+        return None
+    states = re.findall(r"(?m)^(?:State|Estado):[^\n]*", visible)
+    if states not in (["State: Done"], ["Estado: Concluído"]):
+        return None
+    projected = native_reviewed_document(document)
+    _, _, _, current = native_current(projected)
+    return projected if complete(current) else None
+
+
+def native_task_template(toolkit: Path, document: str) -> str | None:
+    """Reuse the pinned ABT canonical Task template for an already enriched
+    native Task, not the unrelated generic CWP Task placeholder sections."""
+    if not document.startswith(("---\n", "---\r\n")):
+        return None
+    header, _, _, _ = native_current(document)
+    metadata = parse_header(header)
+    if metadata.get("type") != "ticket" or metadata.get("work_item_type") != "Task":
+        return None
+    suffix = ".en.md" if metadata.get("language", "en") == "en" else ".md"
+    path = (
+        toolkit.resolve().parent.parent
+        / "common/templates"
+        / ("canonical-task" + suffix)
+    )
+    if not path.is_file():
+        return None
+    template = path.read_text(encoding="utf-8")
+    # Match the original accepted artifact, not an imagined shape.
+    _, body = split_frontmatter(document)
+    expected = {m[1].strip() for m in SECTION.finditer(template)}
+    present = {m[1].strip() for m in SECTION.finditer(body)}
+    return template if expected and expected <= present else None
+
+
 def complete(document: str) -> bool:
     try:
         bounds = _linked_bounds(document)
@@ -237,6 +341,12 @@ def shape(toolkit: Path, record: dict[str, Any], existing: str | None = None) ->
     # exact accepted description remains in metadata; do not nest a complete
     # managed document in Original Description or generate another set of gates.
     accepted = record["description"]
+    if record.get("source") is None:
+        accepted = native_reviewed_document(accepted)
+        if record["kind"] == "task":
+            native_template = native_task_template(toolkit, accepted)
+            if native_template is not None:
+                request["template"] = native_template
     if record.get("source") is None and accepted.startswith(("---\n", "---\r\n")):
         header, body = split_frontmatter(accepted)
         supplied = parse_header(header)
