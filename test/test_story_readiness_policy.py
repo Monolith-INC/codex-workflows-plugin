@@ -221,6 +221,27 @@ class StoryReadinessCoverageTests(unittest.TestCase):
             return coverage_decision("S-1", "REQ-1: First", rows, edges).allowed
 
         self.assertTrue(check(children))
+        # Native ABT YAML commonly serializes role values as quoted strings.
+        self.assertTrue(
+            check(
+                (
+                    operational("T-1", '"delivery"'),
+                    operational("T-2", "'staging'"),
+                    operational("T-3", '"review"'),
+                    operational("T-4", '"breakdown"', LogicalState.DONE),
+                )
+            )
+        )
+        self.assertFalse(
+            check(
+                (
+                    delivery,
+                    replace(staging, description='---\ntask_role: ["staging"]\n---'),
+                    review,
+                    breakdown,
+                )
+            )
+        )
         self.assertFalse(check(children, (*links, ("REQ-1", "T-4"))))
         self.assertFalse(
             check((*children, replace(delivery, id="T-5", title="Staging")))

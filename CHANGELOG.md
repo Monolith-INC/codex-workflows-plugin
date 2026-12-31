@@ -5,6 +5,7 @@
 - Scope native publication duplicate title checks to the actual work-item parent, allowing standard operational Tasks under different Stories without weakening duplicate detection within a Story.
 - Adopt checked native Agile Breakdown acceptance criteria into the managed tracker Definition of Done. Preserve exact accepted descriptions and reject missing or unchecked current completion evidence.
 - Keep already refined native Task content in its canonical template instead of introducing empty generic tracker sections; project exact existing checks into the managed view without marking them done.
+- Read native Task roles with the same strict YAML parser as publication, including valid quoted scalars and duplicate-key rejection.
 
 ## 0.5.36
 
