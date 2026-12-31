@@ -254,6 +254,14 @@ class NativePublicationTests(unittest.TestCase):
             # Multiple Stories legitimately have equally named operational Tasks.
             # The native gateway must scope duplicates to the actual parent,
             # including when a new draft parent is not yet published.
+            # The visible board must not replace the native Task's actual content
+            # with an empty generic Result/Work/Verification template.
+            native_delivery = (
+                native_breakdown.replace("task_role: breakdown", "task_role: delivery")
+                .replace("# Breakdown", "# Test task counts")
+                .replace("State: Done", "State: Backlog")
+                .replace("- [x]", "- [ ]")
+            )
             batch = [
                 {
                     "ref": "draft:second-story",
@@ -273,6 +281,7 @@ class NativePublicationTests(unittest.TestCase):
                     **child,
                     "ref": "draft:second-test",
                     "requestKey": "1" * 64,
+                    "description": native_delivery,
                     "parent": "draft:second-story",
                 },
             ]
@@ -316,6 +325,23 @@ class NativePublicationTests(unittest.TestCase):
             )
             self.assertEqual(adopted["state"], "done")
             self.assertEqual(adopted["description"], native_breakdown)
+            delivery = call(
+                "tracker_get_work_item", {"ref": second_receipt["items"][2]["id"]}
+            )
+            self.assertEqual(delivery["state"], "backlog")
+            self.assertEqual(delivery["description"], native_delivery)
+            paths = list(root.rglob("task-*-test-task-counts.md"))
+            self.assertEqual(len(paths), 2)
+            board_task = next(
+                p
+                for p in paths
+                if "task-" + delivery["id"].rsplit("-", 1)[-1] in p.name
+            )
+            document = board_task.read_text()
+            self.assertNotIn("@TODO", document)
+            self.assertIn("## 🎯 What", document)
+            self.assertIn("## Definition of Done\n\n- [ ] Verify the plan.", document)
+            self.assertNotIn("## Result\n", document)
             with self.assertRaises(IntegrationError):
                 call(
                     "tracker_preview_work_item_publication",
