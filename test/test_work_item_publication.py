@@ -238,6 +238,19 @@ class NativePublicationTests(unittest.TestCase):
                     {"items": [{**row, "requestKey": "d" * 64}]},
                 )
 
+            # Real ABT enriched Task shape has checked Acceptance Criteria,
+            # not a CWP-specific DoD, and preserves the original draft's State.
+            native_breakdown = (
+                "---\ntype: ticket\nwork_item_type: Task\nprovider: local\n"
+                "task_role: breakdown\n---\n\n# Breakdown\n\n"
+                "## 🎯 What\n\nRecord the completed breakdown.\n\nState: Done\n\n"
+                "## 📋 Expected Behavior\n\nThe plan and selected Tasks exist.\n\n"
+                "## ✅ Acceptance Criteria\n\n- [x] Verify the plan.\n"
+                "- [x] Verify selected Task paths.\n\n"
+                "## 🔧 Technical Notes\n\nRecord breakdown only.\n\n"
+                "## 📄 Original Description\n\nState: Done\n"
+            )
+
             # Multiple Stories legitimately have equally named operational Tasks.
             # The native gateway must scope duplicates to the actual parent,
             # including when a new draft parent is not yet published.
@@ -253,6 +266,7 @@ class NativePublicationTests(unittest.TestCase):
                     **breakdown,
                     "ref": "draft:second-breakdown",
                     "requestKey": "f" * 64,
+                    "description": native_breakdown,
                     "parent": "draft:second-story",
                 },
                 {
@@ -264,6 +278,20 @@ class NativePublicationTests(unittest.TestCase):
             ]
             for task in batch[1:]:
                 task.pop("parentId")
+            for invalid in (
+                native_breakdown.replace(
+                    "- [x] Verify the plan.", "- [ ] Verify the plan."
+                ),
+                native_breakdown.replace("State: Done", "State: Backlog", 1),
+                native_breakdown.replace(
+                    "## ✅ Acceptance Criteria", "## 📄 Original Description", 1
+                ),
+            ):
+                with self.assertRaises(IntegrationError):
+                    call(
+                        "tracker_preview_work_item_publication",
+                        {"items": [batch[0], {**batch[1], "description": invalid}]},
+                    )
             second_preview = call(
                 "tracker_preview_work_item_publication", {"items": batch}
             )
@@ -283,6 +311,11 @@ class NativePublicationTests(unittest.TestCase):
                 {"Breakdown", "Test task counts"},
             )
             self.assertEqual(len(call("tracker_list_children", {"ref": ref})), 2)
+            adopted = call(
+                "tracker_get_work_item", {"ref": second_receipt["items"][1]["id"]}
+            )
+            self.assertEqual(adopted["state"], "done")
+            self.assertEqual(adopted["description"], native_breakdown)
             with self.assertRaises(IntegrationError):
                 call(
                     "tracker_preview_work_item_publication",

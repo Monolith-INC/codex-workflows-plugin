@@ -3,6 +3,7 @@
 ## 0.5.37
 
 - Scope native publication duplicate title checks to the actual work-item parent, allowing standard operational Tasks under different Stories without weakening duplicate detection within a Story.
+- Adopt checked native Agile Breakdown acceptance criteria into the managed tracker Definition of Done. Preserve exact accepted descriptions and reject missing or unchecked current completion evidence.
 
 ## 0.5.36
 

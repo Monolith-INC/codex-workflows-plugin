@@ -25,6 +25,55 @@ SECTION = re.compile(r"(?m)^## ([^\n]+)\n")
 TASK = re.compile(r"(?m)^([ \t]*)(?:[-+*]|[0-9]{1,9}[.)])[ \t]+([^\n]*)$")
 
 
+# ABT preserves the raw draft in Original Description; it is never current
+# completion evidence. The native Task's checked ACs are its completion checks.
+ORIGINAL = re.compile(
+    r"(?im)^## (?:📄 )?(?:Original Description|Descrição Original)\s*$"
+)
+ACCEPTANCE = re.compile(
+    r"(?im)^## (?:✅ )?(?:Acceptance Criteria|Critérios de Aceite)\s*$"
+)
+
+
+def native_breakdown_document(document: str) -> str | None:
+    """Project the native completed Breakdown checks onto the managed DoD.
+
+    Keep original accepted bytes in tracker metadata; only its managed view
+    receives the exact checked checklist. An unchecked or absent native
+    checklist cannot authorize Done, even if historical prose says Done.
+    """
+    if not document.startswith(("---\n", "---\r\n")):
+        return None
+    header, body = split_frontmatter(document)
+    if parse_header(header).get("task_role") != "breakdown":
+        return None
+    history = ORIGINAL.search(body)
+    current = body[: history.start()] if history else body
+    visible = NON_CONTENT.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), current)
+    states = re.findall(r"(?m)^(?:State|Estado):[^\n]*", visible)
+    if states not in (["State: Done"], ["Estado: Concluído"]):
+        return None
+    if re.search(r"(?m)^## Definition of Done\s*$", visible):
+        return document if complete(visible) else None
+    sections = tuple(ACCEPTANCE.finditer(visible))
+    if len(sections) != 1:
+        return None
+    rest = visible[sections[0].end() :]
+    end = SECTION.search(rest)
+    acceptance = rest[: end.start()] if end else rest
+    checklist = acceptance.strip()
+    if not complete("## Definition of Done\n\n" + checklist + "\n"):
+        return None
+    translated = current.rstrip() + "\n\n## Definition of Done\n\n" + checklist + "\n\n"
+    return (
+        "---\n"
+        + header
+        + "\n---\n"
+        + translated
+        + (body[history.start() :] if history else "")
+    )
+
+
 def complete(document: str) -> bool:
     try:
         bounds = _linked_bounds(document)
@@ -237,6 +286,8 @@ def shape(toolkit: Path, record: dict[str, Any], existing: str | None = None) ->
     # exact accepted description remains in metadata; do not nest a complete
     # managed document in Original Description or generate another set of gates.
     accepted = record["description"]
+    if record["kind"] == "task":
+        accepted = native_breakdown_document(accepted) or accepted
     if record.get("source") is None and accepted.startswith(("---\n", "---\r\n")):
         header, body = split_frontmatter(accepted)
         supplied = parse_header(header)
