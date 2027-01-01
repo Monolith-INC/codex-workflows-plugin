@@ -139,6 +139,8 @@ class StoryCoverageGatewayTests(unittest.TestCase):
     def test_reads_exact_requirements_and_children(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "lib").mkdir()
+            (root / "lib/work.ts").write_text("// Existing target.\n")
             tracker = {
                 "adapter": "local_tracker",
                 "projectRoot": str(root),

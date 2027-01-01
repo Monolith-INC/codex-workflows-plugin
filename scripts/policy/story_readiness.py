@@ -80,6 +80,11 @@ def requirement_ids(content: str) -> tuple[str, ...]:
 def inventory_decision(files: Sequence[tuple[str, str]]) -> PolicyDecision:
     """Require a nonempty, unique, confined file inventory."""
     paths = tuple(path for path, _ in files)
+    if any(re.search(r"\s[—–]\s", path) for path in paths):
+        return PolicyDecision.deny(
+            "File Inventory must contain exact paths only. Move inline descriptions "
+            "outside the inventory and refine the same implementation plan."
+        )
     valid = all(
         path.strip()
         and not path.startswith(("/", "\\"))

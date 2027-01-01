@@ -33,6 +33,18 @@ TOOLS = [
         },
     },
     {
+        "name": "tracker_read_work_item_publication",
+        "description": "Verify an already published, exact approved batch. Never creates, changes or completes work items.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["items", "approvalDigest"],
+            "properties": {
+                "items": {"type": "array", "items": {"type": "object"}},
+                "approvalDigest": {"type": "string"},
+            },
+        },
+    },
+    {
         "name": "tracker_preview_done_action",
         "description": "Preview correction or recurrence of a completed local item.",
         "inputSchema": {
@@ -548,11 +560,12 @@ def handle_call(
             case (
                 "tracker_preview_work_item_publication"
                 | "tracker_commit_work_item_publication"
+                | "tracker_read_work_item_publication"
             ):
                 from .work_item_publication import publication
 
                 approved = args.get("approvalDigest")
-                if name == "tracker_commit_work_item_publication" and (
+                if name != "tracker_preview_work_item_publication" and (
                     not isinstance(approved, str) or not approved
                 ):
                     raise IntegrationError(
@@ -563,8 +576,9 @@ def handle_call(
                     config,
                     args.get("items"),
                     approved
-                    if name == "tracker_commit_work_item_publication"
+                    if name != "tracker_preview_work_item_publication"
                     else None,
+                    read_only=name == "tracker_read_work_item_publication",
                 )
             case "tracker_preview_done_action":
                 from .done_action import preview

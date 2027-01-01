@@ -15,8 +15,13 @@ retry/reflection state in memory for the invocation.
 
 For an implementation plan, inspect the actual codebase before review. Provide
 an explicit File Inventory of project-relative paths with create, modify, or
-delete actions. Preserve the existing plan and its task mapping; refine the
-same file rather than creating another plan.
+delete actions. Each bullet contains only an action and exact path, never an
+inline explanation. Confirm modify/delete paths exist and create paths do not.
+Put rationale in the plan's milestones. Preserve the existing plan and its task
+mapping; refine the same file rather than creating another plan. Replace draft
+statements about pending Task selection with the exact existing selected Task
+IDs. Check optional values, defaults and cancellation against approved
+requirements; do not introduce contradictory behavior.
 
 For Story implementation planning, use the existing registered named requirements
 and exact delivery Task IDs. Prepare or reuse the technical specification
@@ -36,7 +41,13 @@ artifact requires the approved requirements author's output: register its exact
 bytes as `requirements`, with SHA-256 revision, through the native tracker
 publication workflow. Do not fabricate requirements or recreate the Story.
 A successful result contains the native Ready preview, not a Ready approval.
-Return that result to the caller. Do not start implementation.
+Read the returned file inventory and coverage against the actual codebase and
+current Tasks. If the preview or your own inspection identifies a concrete
+planning defect, correct the existing native specification or plan through the
+same Actor-Critic, publish and read back the revised artifact, then reassess.
+Do not stop after identifying an internally resolvable defect or ask the user
+to correct it. Ask only for a missing decision that would alter approved scope.
+Return the verified clean preview to the caller. Do not start implementation.
 
 ## Publish and verify
 

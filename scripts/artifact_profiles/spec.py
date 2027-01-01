@@ -50,7 +50,8 @@ def _spec_inventory_check(text: str, context: ArtifactContext) -> list[str]:
     decision = inventory_decision(plan_file_inventory(text))
     return (
         [
-            "File Inventory must list unique project-relative paths as '- modify: path' (or create/delete)."
+            decision.reason
+            or "File Inventory must list exact unique project-relative paths as '- modify: path'."
         ]
         if decision.is_denied()
         else []

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.38
+
+- Validate real implementation-plan file paths against the inventory contract and remove stale Task-selection wording during native planning recovery.
+- Read approved publication batches through the native tracker and reconcile only an exact, confirmed incomplete batch; never duplicate an uncertain write.
+- Archive explicitly authorized prior qualification trials with verified board and branch evidence, preserving unmerged commits and refusing ambiguous or active work.
+- Diagnose clean-workspace obstructions and let the storage owner repair them. Return control to native Start with the same verified Ready evidence; never transfer transition ownership or bypass the guard.
+
 ## 0.5.37
 
 - Scope native publication duplicate title checks to the actual work-item parent, allowing standard operational Tasks under different Stories without weakening duplicate detection within a Story.

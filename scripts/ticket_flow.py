@@ -32,6 +32,15 @@ else:
     )
 
 
+STATE = "workflow.ticketFlow"
+LAST_GOOD_STATE = "workflow.ticketFlowLastGood"
+INVALID_STATE = "workflow.ticketFlowInvalid"
+COMBINED_STATE = "workflow.combinedDeliveries"
+PAUSE_STATE = "workflow.ticketFlowPause"
+TICKET_RECORDS = "workflow.ticketFlowRecords"
+PAUSE_RECORDS = "workflow.ticketFlowPauseRecords"
+
+
 def source_branch(repo: Path) -> str:
     """Return the configured source branch, with a default for unconfigured projects."""
     try:

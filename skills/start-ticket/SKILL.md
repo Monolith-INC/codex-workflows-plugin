@@ -22,6 +22,22 @@ If the branch tip changed, review the new commit and pass its exact SHA with
 keep the checkpoint pending. Repair the saved tracker connection, then retry
 resume and continue the saved next action.
 
+If native branch Start or resume reports unfinished prior work, inspect the
+exact saved binding, branch tip, associated tracker item and pull-request or
+closeout evidence before stopping. Finish or resume genuinely unfinished work
+through its native workflow; do not fabricate completion, discard commits or
+disable the single-ticket guard. When a previously authorized local trial reset
+has an exact native `ticket-flow.py archive-trial --preview` snapshot and its
+preserved original board, recover by applying that same snapshot and approved
+digest with `archive-trial --apply --snapshot FILE --approve-digest DIGEST
+--archived-tracker DIRECTORY`. Read back the owner receipt and retry the same
+Start or resume. A lost archival response is resolved by retrying the exact
+approved operation, never by removing Git records manually. Do not treat a
+missing old Story as abandonment evidence or archive the newly prepared Story
+to repair an older association. If the proof of a prior abandoned trial is
+missing, report the exact conflict and request only the missing decision or
+original evidence, preserving both bodies of work.
+
 Fetch the selected work item through the configured tracker adapter.
 
 If the selected item is Done, inspect its completion evidence before proceeding.
@@ -53,6 +69,23 @@ branch. A configured naming convention can suggest a primary ticket. If the
 branch name does not identify it, supply `--primary TICKET` when starting the
 branch. Use `--ticket CHILD` to select a direct child. The branch does not need
 a ticket ID when the project has removed its naming convention.
+
+If native `ticket-flow.py start` requests the configured source branch, check
+its exact revision and the current checkout first. On a clean unrelated
+qualification branch at the same source tip, switch to the configured source
+and retry native Start. Preserve existing work and resolve conflicting files or
+divergent commits before switching; do not bypass the guard by creating a
+branch manually just to invoke resume. When the reported paths are generated
+artifacts, delegate only the obstruction to their owning plugin's supported
+setup or repair operation. Use the exact reported paths, native receipt and
+accepted storage settings to distinguish a machine-local registration receipt
+from authored documents. A document's accepted Git disposition must be known;
+its generated name or folder is not proof that it is private. Preserve tracked
+files and unrelated untracked work; do not silently commit, blanket-ignore or
+delete them. If policy is genuinely unresolved, obtain only that missing
+decision. After the owner confirms repair, recheck the working tree and return
+control to this native Start skill: retry the same ticket-flow operation, never
+ask UPF to perform the transition or replace the existing work item.
 
 Call `tracker_activate_work_item` without `expectedPlan` to preview activation of
 the ticket and its eligible ancestors. After the project authorizes the start
@@ -108,5 +141,15 @@ Ready and Start are separate decisions. For Start, call
 Present its branch-bound plan for the project's Start approval, then call
 `tracker_commit_story_start` with that unchanged plan and approval digest.
 Confirm the selected Story and Start receipt before implementation. If either
-preview or commit fails, preserve the Story and reconcile the reported evidence;
-do not create another ticket to bypass it.
+preview or commit fails, preserve the Story and reconcile the reported evidence
+with the owner of the obstruction. After repair, call `tracker_verify_story_ready`
+with the same Story and existing Ready revision. Resume this native skill and
+retry the same Start preview; a confirmed unchanged Ready receipt needs no new
+Ready approval. If the Start commit outcome is uncertain, first call the native
+`tracker_recover_story_start` with the exact Story, Ready revision and branch.
+If the native owner confirms Start has not taken effect, retry the original
+approved Start plan only when its digest is unchanged. Missing or ambiguous
+read-back is not proof; preserve the evidence and continue native recovery.
+Obtain approval if Start was not yet approved or the plan has changed. Do not
+create another ticket, invoke a UPF transition, or infer Start from a repaired
+obstruction.
