@@ -24,6 +24,8 @@ class LocalStoryCheckpointTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        (self.root / "lib").mkdir()
+        (self.root / "lib/work.ts").write_text("// Existing target.\n")
         self.tracker = {
             "adapter": "local_tracker",
             "projectRoot": str(self.root),
@@ -112,10 +114,9 @@ class LocalStoryCheckpointTest(unittest.TestCase):
         subprocess.run(
             ["git", "-C", str(self.root), "checkout", "-qb", branch], check=True
         )
-        plan = self.call(
-            "tracker_preview_story_start",
-            {"ref": self.story.id, "readyRevision": preview["approvalDigest"]},
-        )
+        exact_ready = {"ref": self.story.id, "readyRevision": preview["approvalDigest"]}
+        ready_evidence = self.call("tracker_verify_story_ready", exact_ready)
+        plan = self.call("tracker_preview_story_start", exact_ready)
         args = {"plan": plan["plan"], "approvalDigest": plan["approvalDigest"]}
         subprocess.run(
             [
@@ -131,6 +132,14 @@ class LocalStoryCheckpointTest(unittest.TestCase):
         with self.assertRaises(IntegrationError):
             self.call("tracker_commit_story_start", args)
         self.assertEqual(self.store.get_work_item(self.story.id).state.value, "ready")
+        self.assertEqual(
+            self.call("tracker_verify_story_ready", exact_ready), ready_evidence
+        )
+        self.assertEqual(
+            self.store.list_artifacts(self.story.id, "workflow-start-checkpoint"), []
+        )
+        # Repair only the Git branch obstruction; the existing native Ready
+        # receipt and original Start approval remain authoritative.
         subprocess.run(
             [
                 "git",
@@ -142,6 +151,10 @@ class LocalStoryCheckpointTest(unittest.TestCase):
             ],
             check=True,
         )
+        self.assertEqual(
+            self.call("tracker_verify_story_ready", exact_ready), ready_evidence
+        )
+        self.assertEqual(self.call("tracker_preview_story_start", exact_ready), plan)
         result = self.call("tracker_commit_story_start", args)
         self.assertEqual(result, self.call("tracker_commit_story_start", args))
         self.assertEqual(result["branch"], branch)
@@ -161,6 +174,7 @@ class LocalStoryCheckpointTest(unittest.TestCase):
             files = [{"path": f"lib/work-{number}.ts", "action": "modify"}]
             snapshot = {**candidate["snapshot"], "files": files}
             if digest(snapshot) < first["approvalDigest"]:
+                (self.root / files[0]["path"]).write_text("// Existing target.\n")
                 self.ready_args = {**self.ready_args, "files": files}
                 break
         else:

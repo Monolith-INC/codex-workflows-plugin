@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -118,6 +119,57 @@ else:
                 }
             )
         )
+
+    def test_start_source_guard_preserves_generated_and_unrelated_untracked_paths(self):
+        self.git(self.repo, "switch", "-c", "test/upf-qualification")
+        generated = (
+            ".agent-continuity/project-hooks-codex.json",
+            "_bmad-output/prd.md",
+        )
+        for name in generated:
+            target = self.repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("Generated native evidence")
+        self.assertIn("Switch to main first", self.flow("start", A, code=2))
+        self.git(self.repo, "switch", "main")
+        for name in generated:
+            self.assertEqual(
+                (self.repo / name).read_text(), "Generated native evidence"
+            )
+        blocked = self.flow("start", A, code=2)
+        self.assertTrue(all(name in blocked for name in generated))
+        unrelated = self.repo / "unrelated-user.txt"
+        unrelated.write_text("Preserve user work")
+        self.assertIn(unrelated.name, self.flow("start", A, code=2))
+        self.assertEqual(unrelated.read_text(), "Preserve user work")
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+        self.assertNotIn(
+            A, self.git(self.repo, "branch", "--format=%(refname:short)").splitlines()
+        )
+        self.assertNotIn(
+            "workflow.ticketflow=", self.git(self.repo, "config", "--local", "--list")
+        )
+        # Fixture-supplied exact local storage disposition models the owner
+        # repairing its own configuration; ticket-flow does not perform it.
+        # The actual native setup owners are qualified separately. No whole
+        # output directory is ignored, and unrelated work still blocks Start.
+        exclude = self.repo / ".git/info/exclude"
+        with exclude.open("a") as stream:
+            stream.write("\n" + "\n".join("/" + name for name in generated) + "\n")
+        self.assertIn(unrelated.name, self.flow("start", A, code=2))
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), "main")
+        # A synthetic project owner resolves the remaining unrelated work by
+        # preserving it outside the checkout. The original native Start retries.
+        preserved = self.root / unrelated.name
+        unrelated.rename(preserved)
+        self.assertEqual(self.git(self.repo, "status", "--porcelain"), "")
+        self.flow("start", A)
+        self.assertEqual(self.git(self.repo, "branch", "--show-current"), A)
+        self.assertEqual(preserved.read_text(), "Preserve user work")
+        for name in generated:
+            self.assertEqual(
+                (self.repo / name).read_text(), "Generated native evidence"
+            )
 
     def test_start_pulls_latest_main_and_refuses_another_worktree(self):
         updated = self.commit(self.writer, "remote update")
@@ -1124,18 +1176,22 @@ else:
         self.assertEqual((self.root / "session").read_text(), "closed")
         self.assertEqual(self.git(main_checkout, "branch", "--show-current"), "main")
 
-    def configured_local_tracker(self, *, shared=False):
+    def configured_local_tracker(self, *, shared=False, storage_format="json"):
         from scripts.integrations.local_tracker import (
             LOCAL_TRACKER_BINDINGS,
             LocalTrackerStore,
         )
 
-        store = LocalTrackerStore({"projectRoot": str(self.repo)})
+        local = {"projectRoot": str(self.repo), "storageFormat": storage_format}
+        if storage_format == "markdown":
+            local["toolkitExecutable"] = os.environ["AGILE_BACKLOG_TOOLKIT_EXECUTABLE"]
+        store = LocalTrackerStore(local)
         config = {
             "schemaVersion": 1,
             "branchTemplate": "{category}/{key}-{slug}",
             "tracker": {
                 "adapter": "local_tracker",
+                **local,
                 "ticketFlow": {
                     "enabled": True,
                     **(
@@ -1152,6 +1208,13 @@ else:
                         ),
                         "--project-root",
                         str(self.repo),
+                        "--storage-format",
+                        storage_format,
+                        *(
+                            ["--toolkit-executable", local["toolkitExecutable"]]
+                            if storage_format == "markdown"
+                            else []
+                        ),
                     ],
                 },
                 "bindings": dict(LOCAL_TRACKER_BINDINGS),
@@ -1165,6 +1228,277 @@ else:
             "/.codex-workflows/\n/.local-tracker/\n"
         )
         return store, config, directory / "integrations.json"
+
+    def prior_trial(self, storage_format="json"):
+        store, config, settings = self.configured_local_tracker(
+            storage_format=storage_format
+        )
+        story = store.create_work_item("user_story", "Prior trial", "Original evidence")
+        name = f"feature/{story.key}-abandoned-trial"
+        self.flow("start", name)
+        tip = self.commit(self.repo, "Prior trial implementation")
+        archive = self.root / "private-archive"
+        archive.mkdir(mode=0o700)
+        return store, config, settings, story, name, tip, archive
+
+    def preserve_trial(self, archive):
+        preview = json.loads(self.flow("archive-trial", "--preview"))
+        path = archive / "preview.json"
+        path.write_text(json.dumps(preview))
+        preserved = archive / "board"
+        (self.repo / preview["snapshot"]["trackerRoot"]).rename(preserved)
+        (self.repo / ".codex-workflows").rename(archive / "settings")
+        args = (
+            "archive-trial",
+            "--apply",
+            "--snapshot",
+            str(path),
+            "--approve-digest",
+            preview["approvalDigest"],
+            "--archived-tracker",
+            str(preserved),
+        )
+        return preview, args, preserved
+
+    def test_explicit_trial_archive_recovers_real_branch_start_and_native_receipt(self):
+        self.check_trial_archive_and_start()
+
+    @unittest.skipUnless(
+        Path(os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")).is_file(),
+        "Set AGILE_BACKLOG_TOOLKIT_EXECUTABLE to the released toolkit",
+    )
+    def test_explicit_trial_archive_recovers_real_markdown_native_start_receipt(self):
+        self.check_trial_archive_and_start("markdown")
+
+    def check_trial_archive_and_start(self, storage_format="json"):
+        from hashlib import sha256
+
+        from scripts.integrations.discovery import mapping_presets
+        from scripts.integrations.gateway import handle_call
+        from scripts.integrations.local_tracker import LocalTrackerStore
+
+        store, config, settings, prior, name, tip, archive = self.prior_trial(
+            storage_format
+        )
+        config["tracker"]["mappings"] = mapping_presets("local_tracker")
+        settings.write_text(json.dumps(config))
+        later = store.create_work_item(
+            "user_story", "Later story used as negative proof", ""
+        )
+        replay = f"feature/{prior.key}-replay-trial"
+        self.git(self.repo, "branch", replay, tip)
+        self.git(self.repo, "switch", "-q", "main")
+        before = self.git(
+            self.repo, "config", "--local", "--get", "workflow.ticketFlow"
+        )
+        # Missing/unfinished state is still protected in ordinary Start, without abandonment approval.
+        self.assertIn(
+            "archive-trial", self.flow("start", f"feature/{later.key}-next", code=2)
+        )
+        self.assertEqual(
+            self.git(self.repo, "config", "--local", "--get", "workflow.ticketFlow"),
+            before,
+        )
+        preview, args, preserved = self.preserve_trial(archive)
+        self.assertEqual(preview["snapshot"]["branches"][name], tip)
+        receipt = json.loads(self.flow(*args))
+        self.assertEqual(receipt["kind"], "trial-archive-confirmed")
+        rename = next(
+            row for row in receipt["archivedBranches"] if row["branch"] == name
+        )
+        self.assertEqual(
+            {row["branch"] for row in receipt["archivedBranches"]}, {name, replay}
+        )
+        self.assertTrue(
+            all(
+                self.git(self.repo, "rev-parse", row["archive"]) == tip
+                for row in receipt["archivedBranches"]
+            )
+        )
+        self.assertEqual(self.git(self.repo, "rev-parse", rename["archive"]), tip)
+        self.assertNotIn(
+            name,
+            self.git(self.repo, "branch", "--format=%(refname:short)").splitlines(),
+        )
+        self.assertEqual(receipt, json.loads(self.flow(*args)))
+        status = json.loads(self.flow("archive-trial", "--status"))
+        self.assertEqual(status["activeRecords"], [])
+        self.assertEqual(status["ticketBranches"], [])
+        archived = LocalTrackerStore(
+            {**store.config, "projectRoot": str(archive), "root": "board"}
+        )
+        self.assertEqual(archived.get_work_item(prior.id).state.value, "backlog")
+        self.assertEqual(
+            archived.get_work_item(prior.id).description, "Original evidence"
+        )
+
+        # A new board may reuse native numeric IDs: old commits and bindings must not be revived.
+        shutil.copytree(archive / "settings", self.repo / ".codex-workflows")
+        fresh = LocalTrackerStore(store.config)
+        story = fresh.create_work_item("user_story", "New trial", "Ready criteria")
+        task = fresh.create_work_item("task", "Task", "Delivery", story.id)
+        revisions = {
+            kind: "sha256:" + sha256(content.encode()).hexdigest()
+            for kind, content in (
+                ("requirements", "REQ-1: implement the requirement"),
+                ("implementation-plan", "Plan"),
+                ("tech-spec", "Specification"),
+            )
+        }
+        for kind, content in (
+            ("requirements", "REQ-1: implement the requirement"),
+            ("implementation-plan", "Plan"),
+            ("tech-spec", "Specification"),
+        ):
+            fresh.publish_artifact(story.id, kind, kind, content, revisions[kind])
+        # Track a real existing target so the candidate file-inventory guard is exercised.
+        (self.repo / "work.txt").write_text("Existing target")
+        self.git(self.repo, "add", "work.txt")
+        self.commit(self.repo, "Fixture file baseline")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        target = f"feature/{story.key}-next-trial"
+        self.assertIn("Registered", self.flow("start", target))
+        ready = handle_call(
+            "tracker_preview_story_ready",
+            {
+                "ref": story.id,
+                "revisions": revisions,
+                "files": [{"path": "work.txt", "action": "modify"}],
+                "coverage": [{"requirement": "REQ-1", "task": task.id}],
+            },
+            project_root=self.repo,
+        )
+        handle_call(
+            "tracker_commit_story_ready",
+            {"snapshot": ready["snapshot"], "approvalDigest": ready["approvalDigest"]},
+            project_root=self.repo,
+        )
+        start = handle_call(
+            "tracker_preview_story_start",
+            {"ref": story.id, "readyRevision": ready["approvalDigest"]},
+            project_root=self.repo,
+        )
+        decision = {"plan": start["plan"], "approvalDigest": start["approvalDigest"]}
+        confirmed = handle_call(
+            "tracker_commit_story_start", decision, project_root=self.repo
+        )
+        self.assertEqual(
+            confirmed,
+            handle_call("tracker_commit_story_start", decision, project_root=self.repo),
+        )
+        self.assertEqual(fresh.get_work_item(story.id).state.value, "in_progress")
+        self.assertEqual(
+            len(fresh.list_artifacts(story.id, "workflow-start-checkpoint")), 1
+        )
+        self.assertEqual(receipt, json.loads(self.flow(*args)))
+        self.assertEqual(self.flow("key").strip(), story.key)
+        self.assertEqual(self.git(self.repo, "rev-parse", rename["archive"]), tip)
+
+    def test_trial_archive_refuses_new_unapproved_ticket_branch(self):
+        _, _, _, _, name, tip, archive = self.prior_trial()
+        _, args, _ = self.preserve_trial(archive)
+        self.git(self.repo, "branch", "feature/STORY-9999-new-work", tip)
+        self.assertIn("new ticket branch", self.flow(*args, code=2))
+        self.assertEqual(self.git(self.repo, "rev-parse", name), tip)
+        self.assertFalse((archive / "cwp-trial-apply-intent.json").exists())
+
+    def test_trial_archive_new_checkout_empty_state(self):
+        archive = self.root / "empty-state"
+        archive.mkdir(mode=0o700)
+        preview = json.loads(self.flow("archive-trial", "--preview"))
+        self.assertIsNone(preview["snapshot"]["trackerRoot"])
+        path = archive / "preview.json"
+        path.write_text(json.dumps(preview))
+        args = (
+            "archive-trial",
+            "--apply",
+            "--snapshot",
+            str(path),
+            "--approve-digest",
+            preview["approvalDigest"],
+        )
+        receipt = json.loads(self.flow(*args))
+        self.assertEqual(receipt["archivedBranches"], [])
+        self.assertEqual(receipt, json.loads(self.flow(*args)))
+        self.assertEqual(
+            json.loads(self.flow("archive-trial", "--status"))["activeRecords"], []
+        )
+
+    def test_trial_archive_rejects_open_pr_and_remote_unmerged_work(self):
+        _, _, _, _, name, tip, _ = self.prior_trial()
+        self.open_prs.write_text(
+            json.dumps([{"headRefName": name, "url": "https://example.invalid/pr/1"}])
+        )
+        self.assertIn(
+            "open pull request", self.flow("archive-trial", "--preview", code=2)
+        )
+        self.open_prs.write_text("[]")
+        self.git(self.repo, "push", "-q", "origin", name)
+        self.assertIn(
+            "also exists on origin", self.flow("archive-trial", "--preview", code=2)
+        )
+        self.assertEqual(self.git(self.repo, "rev-parse", name), tip)
+
+    def test_trial_archive_rejects_missing_old_board_item_or_binding_mismatch(self):
+        from scripts.integrations.local_tracker import LocalTrackerStore
+
+        store, _, _, prior, name, tip, archive = self.prior_trial()
+        store.root.rename(archive / "old-board")
+        LocalTrackerStore({"projectRoot": str(self.repo)})
+        self.assertIn(
+            "not proof of abandonment", self.flow("archive-trial", "--preview", code=2)
+        )
+        self.git(self.repo, "config", "workflow.ticketFlowLastGood", "null")
+        self.assertIn(
+            "bindings disagree", self.flow("archive-trial", "--preview", code=2)
+        )
+        self.assertEqual(self.git(self.repo, "rev-parse", name), tip)
+
+    def test_trial_archive_rejects_wrong_approval_and_changed_preservation_before_rename(
+        self,
+    ):
+        _, _, _, _, name, tip, archive = self.prior_trial()
+        _, args, preserved = self.preserve_trial(archive)
+        wrong = tuple(
+            "sha256:" + "0" * 64 if arg.startswith("sha256:") else arg for arg in args
+        )
+        self.assertIn("snapshot or repository changed", self.flow(*wrong, code=2))
+        (preserved / "changed.txt").write_text("Changed after preview")
+        self.assertIn("byte-for-byte", self.flow(*args, code=2))
+        self.assertEqual(self.git(self.repo, "rev-parse", name), tip)
+        self.assertFalse((archive / "cwp-trial-apply-intent.json").exists())
+
+    def test_trial_archive_recovers_interruption_after_ref_rename_and_partial_config_clear(
+        self,
+    ):
+        _, _, _, _, name, tip, archive = self.prior_trial()
+        preview, args, _ = self.preserve_trial(archive)
+        # Inject a genuine process interruption at the existing Git config boundary,
+        # after native intent and archive-branch rename, before all keys are cleared.
+        real_git = shutil.which("git")
+        self.stub(
+            "git",
+            f"""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+if sys.argv[1:] == ['config', '--local', '--unset-all', 'workflow.ticketFlowLastGood']:
+    os._exit(91)
+os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])
+""",
+        )
+        self.flow(*args, code=2)
+        intent = json.loads((archive / "cwp-trial-apply-intent.json").read_text())
+        self.assertFalse((archive / "cwp-trial-apply-receipt.json").exists())
+        rename = intent["archivedBranches"][0]
+        self.assertEqual(rename["branch"], name)
+        self.assertEqual(self.git(self.repo, "rev-parse", rename["archive"]), tip)
+        (self.bin / "git").unlink()
+        confirmed = json.loads(self.flow(*args))
+        self.assertEqual(confirmed, intent)
+        self.assertEqual(json.loads(self.flow(*args)), confirmed)
+        self.assertEqual(
+            json.loads(self.flow("archive-trial", "--status"))["activeRecords"], []
+        )
 
     def test_start_binds_a_story_using_the_configured_tracker(self):
         store, config, settings = self.configured_local_tracker()

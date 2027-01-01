@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from scripts.integrations.contracts import IntegrationError
 from scripts.integrations.gateway import handle_call
@@ -139,6 +140,7 @@ class NativePublicationTests(unittest.TestCase):
             ]
             preview = call("tracker_preview_work_item_publication", {"items": [row]})
             self.assertEqual(preview["kind"], "publication-preview")
+            self.assertEqual(preview["destination"]["project"], str(root))
             self.assertFalse(call("tracker_search_work_items", {"query": ""})["items"])
             with self.assertRaises(IntegrationError):
                 call(
@@ -150,7 +152,30 @@ class NativePublicationTests(unittest.TestCase):
                 )
             self.assertFalse(call("tracker_search_work_items", {"query": ""})["items"])
             args = {"items": [row], "approvalDigest": preview["approvalDigest"]}
+            with self.assertRaises(IntegrationError) as incomplete:
+                call("tracker_read_work_item_publication", args)
+            self.assertEqual(incomplete.exception.code, "publication_incomplete")
+            self.assertFalse(call("tracker_search_work_items", {"query": ""})["items"])
             receipt = call("tracker_commit_work_item_publication", args)
+            # Simulate a lost reply: recovery verifies the exact native batch without
+            # invoking commit again or modifying any stored document.
+            before = {p: p.read_bytes() for p in root.rglob("*.md")}
+            self.assertEqual(receipt, call("tracker_read_work_item_publication", args))
+            self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*.md")})
+            with self.assertRaises(IntegrationError):
+                call(
+                    "tracker_read_work_item_publication",
+                    {**args, "items": [{**row, "title": "Changed"}]},
+                )
+            original_config = config.read_text()
+            changed = json.loads(original_config)
+            changed["tracker"]["root"] = "other-board"
+            config.write_text(json.dumps(changed))
+            try:
+                with self.assertRaises(IntegrationError):
+                    call("tracker_read_work_item_publication", args)
+            finally:
+                config.write_text(original_config)
             self.assertEqual(
                 receipt, call("tracker_commit_work_item_publication", args)
             )
@@ -391,6 +416,70 @@ class NativePublicationTests(unittest.TestCase):
                 call("tracker_assess_story_planning", {"ref": ref})["kind"],
                 "story-planning-incomplete",
             )
+
+            # Inject an interruption between two native keyed creations. The
+            # read-only call proves an incomplete (not unknown) attempt, after
+            # validating all extant bytes. Native commit can reconcile the same
+            # approved digest without replacing any existing item.
+            from scripts.integrations.adapters import tracker_adapter
+            from scripts.integrations.config import load_config
+
+            interrupted = [
+                {
+                    "ref": f"interrupted:{index}",
+                    "requestKey": key * 64,
+                    "kind": "user_story",
+                    "title": f"Interrupted {index}",
+                    "description": f"Unchanged description {index}.",
+                }
+                for index, key in enumerate(("7", "8"), start=1)
+            ]
+            partial_preview = call(
+                "tracker_preview_work_item_publication", {"items": interrupted}
+            )
+            partial_args = {
+                "items": interrupted,
+                "approvalDigest": partial_preview["approvalDigest"],
+            }
+            adapter = tracker_adapter(load_config(root).tracker)
+            original_create = adapter.create_work_item
+
+            def interrupt_second(*args, **kwargs):
+                if kwargs.get("request_key") == interrupted[1]["requestKey"]:
+                    raise IntegrationError(
+                        "transport_lost", "Simulated native interruption."
+                    )
+                return original_create(*args, **kwargs)
+
+            with (
+                patch(
+                    "scripts.integrations.gateway.tracker_adapter", return_value=adapter
+                ),
+                patch.object(adapter, "create_work_item", side_effect=interrupt_second),
+                self.assertRaises(IntegrationError) as interrupted_call,
+            ):
+                call("tracker_commit_work_item_publication", partial_args)
+            self.assertEqual(interrupted_call.exception.code, "transport_lost")
+            existing = call("tracker_search_work_items", {"query": "Interrupted"})[
+                "items"
+            ]
+            self.assertEqual(len(existing), 1)
+            before = {p: p.read_bytes() for p in root.rglob("*.md")}
+            with self.assertRaises(IntegrationError) as missing:
+                call("tracker_read_work_item_publication", partial_args)
+            self.assertEqual(missing.exception.code, "publication_incomplete")
+            self.assertEqual(before, {p: p.read_bytes() for p in root.rglob("*.md")})
+            repaired = call("tracker_commit_work_item_publication", partial_args)
+            self.assertEqual(repaired["items"][0]["id"], existing[0]["id"])
+            self.assertEqual(
+                len(
+                    call("tracker_search_work_items", {"query": "Interrupted"})["items"]
+                ),
+                2,
+            )
+            self.assertEqual(
+                repaired, call("tracker_read_work_item_publication", partial_args)
+            )
             plan += (
                 "\n## Planning Inputs\n- requirements: "
                 + row["additionalArtifacts"][0]["revision"]
@@ -398,6 +487,22 @@ class NativePublicationTests(unittest.TestCase):
                 + hashlib.sha256(tech.encode()).hexdigest()
                 + "\n"
             )
+            (root / "lib").mkdir(exist_ok=True)
+            (root / "lib/counts.dart").write_text("// Existing product file.\n")
+            malformed = plan.replace(
+                "lib/counts.dart", "lib/counts.dart — update count display."
+            )
+            publish("implementation-plan", malformed)
+            denied = call("tracker_assess_story_planning", {"ref": ref})
+            self.assertEqual(denied["kind"], "story-planning-incomplete", denied)
+            self.assertIn("File Inventory", denied["reason"])
+            publish(
+                "implementation-plan",
+                plan.replace("lib/counts.dart", "lib/absent.dart"),
+            )
+            denied = call("tracker_assess_story_planning", {"ref": ref})
+            self.assertEqual(denied["kind"], "story-planning-incomplete", denied)
+            self.assertIn("lib/absent.dart", denied["reason"])
             publish("implementation-plan", plan)
             complete = call("tracker_assess_story_planning", {"ref": ref})
             self.assertEqual(complete["kind"], "story-planning-complete", complete)

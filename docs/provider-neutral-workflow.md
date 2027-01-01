@@ -160,6 +160,29 @@ the same numeric suffix when that suffix is unique across the local board. The
 workflow records the full canonical work-item ID. If multiple items share the
 number, resolution stops and the full work-item key is required.
 
+## Explicit local trial archive
+
+An abandoned local trial is not a delivered ticket. Before resetting a test
+checkout, preview `ticket-flow.py archive-trial --preview` while the original
+local board and its ticket associations remain available. The preview binds the
+exact Git records, original branch tips, board fingerprint and checkout. Review
+and authorize that specific reset; preserve the preview and original board in
+one external private archive. After moving the prior workspace files to that
+archive, run `ticket-flow.py archive-trial --apply --snapshot FILE
+--approve-digest DIGEST --archived-tracker DIRECTORY` from the same checkout.
+
+The owner verifies the preserved board, rechecks remote and checkout safety,
+renames exact historical branches into a non-ticket archive namespace (commits
+and reflogs remain), and clears only the captured CWP records. It records intent
+before changes and returns a read-back receipt with the old/new branch map.
+A retry of the same approved operation resumes any interrupted archive or
+returns the confirmed receipt. Use `archive-trial --status` to inspect remaining
+local ticket records and branch names before declaring a trial reset complete.
+Open pull requests, unmerged remote branches, ambiguous records, missing prior
+items or changed evidence stop archival. No tracker item is marked Done. Do not
+use this exceptional operation as a substitute for normal ticket closeout or
+native Start authorization.
+
 ## Tracking pause
 
 `/skip-tracker` records `tracking.mode: skipped` without removing the configured

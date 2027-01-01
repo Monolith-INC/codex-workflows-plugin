@@ -1285,6 +1285,8 @@ class TestNativeMarkdownDefault(unittest.TestCase):
                     },
                 )
                 revisions[kind] = revision
+            (target / "lib").mkdir(exist_ok=True)
+            (target / "lib/example.py").write_text("# Existing target.\n")
             ready = call(
                 "tracker_preview_story_ready",
                 {

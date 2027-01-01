@@ -20,7 +20,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from integrations.branch_convention import UUID_KEY  # noqa: E402
-from ticket_flow import local_associations, source_branch, tracker_scope  # noqa: E402
+from ticket_flow import (  # noqa: E402
+    COMBINED_STATE,
+    PAUSE_RECORDS,
+    PAUSE_STATE,
+    STATE,
+    TICKET_RECORDS,
+    local_associations,
+    source_branch,
+    tracker_scope,
+)
 from ticket_flow_associations import (  # noqa: E402
     REGISTRY,
     Association,
@@ -128,11 +137,6 @@ def origin_branch(repo: Path) -> str:
     return f"refs/remotes/origin/{source_branch(repo)}"
 
 
-STATE = "workflow.ticketFlow"
-COMBINED_STATE = "workflow.combinedDeliveries"
-PAUSE_STATE = "workflow.ticketFlowPause"
-TICKET_RECORDS = "workflow.ticketFlowRecords"
-PAUSE_RECORDS = "workflow.ticketFlowPauseRecords"
 KEY = rf"(?:{UUID_KEY}|(?:[A-Z][A-Z0-9]*-)?[0-9]+)"
 BRANCH = re.compile(rf"[a-z][a-z0-9-]*/({KEY})-[a-z0-9]+(?:-[a-z0-9]+)*")
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -345,9 +349,15 @@ def serialized(repo: Path) -> Iterator[None]:
 
 
 def clean(repo: Path) -> None:
-    if git(repo, "status", "--porcelain", "--untracked-files=normal"):
+    changes = git(repo, "status", "--porcelain", "--untracked-files=all").splitlines()
+    if changes:
+        displayed = "; ".join(changes[:12])
+        omitted = f"; {len(changes) - 12} more" if len(changes) > 12 else ""
         raise Refusal(
-            f"Preserve or finish the uncommitted work in {repo} before switching branches."
+            f"Preserve or finish the uncommitted work in {repo} before switching branches. "
+            f"Conflicting paths: {displayed}{omitted}. "
+            "For generated artifacts, reconcile the owning workflow's configured storage policy; "
+            "do not silently commit, ignore, or discard other work."
         )
 
 
@@ -721,10 +731,25 @@ def require_idle(repo: Path, requested: str) -> None:
         ):
             return
         case Ticket(name):
-            message = f"Finish {name} before starting another ticket. Check its pull request and closeout status."
+            message = prior_ticket_recovery(repo, name, "starting another ticket")
             if not one_ticket_warn(repo):
                 raise Refusal(message)
             print(f"Warning: {message}", file=sys.stderr)
+
+
+def prior_ticket_recovery(repo: Path, name: str, action: str) -> str:
+    tip = run(
+        repo, "git", "rev-parse", "--verify", f"refs/heads/{name}", accepted=(0, 128)
+    ).stdout.strip()
+    return (
+        f"Finish {name} before {action}. Prior ticket tip: {tip or 'unavailable'}. "
+        "Check its exact native tracker item, `gh pr list --head "
+        + name
+        + "` and closeout evidence. "
+        "If this was an explicitly abandoned local trial, apply its exact approved "
+        "ticket-flow.py archive-trial snapshot and preserved local board, then retry. "
+        "A missing tracker item or an unmerged branch alone is not abandonment evidence."
+    )
 
 
 def local_branch_exists(repo: Path, name: str) -> bool:
@@ -995,7 +1020,8 @@ def start(
         )
     if pending := unfinished_branch(repo, base):
         message = (
-            f"Unfinished work: {pending}. Resume that ticket before starting another."
+            f"Unfinished work: {pending}. Resume that ticket before starting another. "
+            + prior_ticket_recovery(repo, pending, "starting another ticket")
         )
         if not one_ticket_warn(repo):
             raise Refusal(message)
@@ -1114,7 +1140,8 @@ def pending_pause(repo: Path, name: str) -> dict | None:
     other = None if one_ticket_warn(repo) else pause_checkpoint(repo)
     if other is not None and other["status"] == "paused":
         raise Refusal(
-            f"Resume the paused branch {other['branch']} before starting other work."
+            f"Resume the paused branch {other['branch']} before starting other work. "
+            + prior_ticket_recovery(repo, other["branch"], "starting other work")
         )
     return None
 
@@ -1208,7 +1235,7 @@ def resume(repo: Path, accepted_tip: str | None = None, primary: str = "") -> st
     warn = not same_branch and one_ticket_warn(repo)
     match bound:
         case Ticket(other) if other != name and not warn:
-            raise Refusal(f"Finish {other} before resuming {name}.")
+            raise Refusal(prior_ticket_recovery(repo, other, f"resuming {name}"))
         case Ticket(other) if other != name:
             print(f"Warning: {other} remains unfinished.", file=sys.stderr)
     saved = bound if same_branch else archived_ticket(repo, name) if warn else None
@@ -1765,6 +1792,38 @@ def finish(
     )
 
 
+def archive_trial(repo: Path, args: argparse.Namespace) -> str:
+    from trial_archive import (
+        ArchiveHost,
+        archive_apply,
+        archive_preview,
+        archive_status,
+    )
+
+    host = ArchiveHost(
+        git,
+        run,
+        github,
+        branch,
+        known_ticket_branch,
+        current,
+        records,
+        pause_checkpoint,
+        checkouts,
+        association_options,
+        branch_naming,
+        convention_key,
+        ancestor,
+    )
+    if args.status:
+        return archive_status(host, repo)
+    if args.preview:
+        return archive_preview(host, repo)
+    return archive_apply(
+        host, repo, args.snapshot, args.approve_digest, args.archived_tracker
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -1784,6 +1843,17 @@ def main() -> int:
         metavar="TICKET",
         help="Reconcile a missing scoped branch association.",
     )
+    archive = commands.add_parser(
+        "archive-trial",
+        help="Archive an explicitly approved abandoned local trial without deleting work or changing tracker state.",
+    )
+    archive_mode = archive.add_mutually_exclusive_group(required=True)
+    archive_mode.add_argument("--preview", action="store_true")
+    archive_mode.add_argument("--apply", action="store_true")
+    archive_mode.add_argument("--status", action="store_true")
+    archive.add_argument("--snapshot", type=Path)
+    archive.add_argument("--approve-digest")
+    archive.add_argument("--archived-tracker", type=Path)
     commands.add_parser("select").add_argument("ticket")
     commands.add_parser("key")
     commands.add_parser("branch-key").add_argument("branch")
@@ -1817,7 +1887,19 @@ def main() -> int:
         "pr", nargs="?", default=""
     )
     args = parser.parse_args()
+    if args.action == "archive-trial" and (
+        (args.apply and not (args.snapshot and args.approve_digest))
+        or (
+            not args.apply
+            and (args.snapshot or args.approve_digest or args.archived_tracker)
+        )
+    ):
+        archive.error(
+            "Apply requires --snapshot and --approve-digest; other modes take no evidence arguments."
+        )
+
     actions: dict[str, Callable[[Path], str]] = {
+        "archive-trial": lambda repo: archive_trial(repo, args),
         "start": lambda repo: start(
             repo, args.branch, args.ticket, tuple(args.related), primary=args.primary
         ),
@@ -1870,6 +1952,8 @@ def main() -> int:
         ValueError,
         KeyError,
         TypeError,
+        AttributeError,
+        IndexError,
         subprocess.TimeoutExpired,
     ) as error:
         print(f"Blocked: {error}", file=sys.stderr)

@@ -27,7 +27,7 @@ from policy.story_readiness import (
 
 from ..ticket_flow import scoped_branch_item
 from .branch_convention import branch_key
-from .contracts import IntegrationError
+from .contracts import IntegrationError, LogicalState
 from .mcp_client import client_from_connection
 from .tracker_bindings import read_tracker_children, read_tracker_item
 
@@ -188,6 +188,25 @@ def preview_story_ready(
             inventory.reason or "A file path contains a symbolic link.",
         )
     story = read_tracker_item(adapter, ref)
+    # Initial readiness must bind real files. Replaying an already started
+    # Story must not require deleted files or newly created paths to revert.
+    if story.state in (LogicalState.BACKLOG, LogicalState.READY):
+        mismatches = tuple(
+            (path, action)
+            for path, action in files
+            if (
+                action in ("modify", "delete")
+                and not (config.project_root / path).is_file()
+            )
+            or (action == "create" and (config.project_root / path).exists())
+        )
+        if mismatches:
+            targets = ", ".join(f"{action}: {path}" for path, action in mismatches)
+            raise IntegrationError(
+                "readiness_denied",
+                f"File Inventory does not match the current project: {targets}. "
+                "Inspect the actual files, refine the same plan, publish and verify it, then retry planning.",
+            )
     if args.get("key") is not None and args["key"] != story.key:
         raise IntegrationError(
             "readiness_denied", "The selected key does not identify the same Story."

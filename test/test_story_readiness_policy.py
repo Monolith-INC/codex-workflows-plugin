@@ -108,6 +108,7 @@ class StoryReadinessCoverageTests(unittest.TestCase):
             "C:\\secret",
             "dir\\..\\file",
             "line\nbreak",
+            "lib/count.ts — update display",
         ):
             self.assertFalse(inventory_decision(((path, "modify"),)).allowed, path)
         self.assertFalse(

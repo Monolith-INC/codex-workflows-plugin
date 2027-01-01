@@ -22,7 +22,9 @@ Checkbox list with estimates.
 
 List one exact project-relative file per bullet using `- modify: path`,
 `- create: path`, or `- delete: path`. Inspect the codebase and bind the paths
-to the delivery tasks.
+to the delivery tasks. Add only the exact path to each bullet, without inline
+descriptions; put rationale in Milestones. Modify/delete targets must exist;
+create targets must not yet exist.
 
 ## Dependencies
 

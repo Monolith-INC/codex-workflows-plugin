@@ -27,6 +27,8 @@ class ActiveMigrationTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        (self.root / "lib").mkdir()
+        (self.root / "lib/work.ts").write_text("// Existing target.\n")
         self.old_ref = "b36e4594-a951-4563-9cab-75d54c63e046"
         self.task_ref = "18f5bc03-7839-4b91-b0ea-287942e94bf2"
         self.breakdown_ref = "b037f4a8-e49c-4af9-a54b-25909142a8ce"
@@ -34,7 +36,7 @@ class ActiveMigrationTest(unittest.TestCase):
         (self.root / ".gitignore").write_text(
             ".source-board/\nTickets/\n.codex-workflows/\n"
         )
-        self.git("add", ".gitignore")
+        self.git("add", ".gitignore", "lib/work.ts")
         self.git(
             "-c",
             "user.name=Migration Test",

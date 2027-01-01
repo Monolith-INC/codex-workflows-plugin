@@ -233,7 +233,12 @@ def _parent(
 
 
 def publication(
-    tracker: Any, config: Any, raw: Any, approved: str | None = None
+    tracker: Any,
+    config: Any,
+    raw: Any,
+    approved: str | None = None,
+    *,
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Preview or commit the same exact logical batch on the configured tracker."""
     if config.tracker.get("adapter") != "local_tracker":
@@ -244,6 +249,8 @@ def publication(
     # Bind to the actual provider configuration, not a path chosen by a caller.
     destination = {"project": str(config.project_root), "tracker": config.tracker}
     approval = digest({"destination": destination, "items": rows})
+    if read_only and approved is None:
+        raise invalid("Supply the exact saved publication approval for read-back.")
     if approved is not None and approval != approved:
         raise conflict(
             "Publication approval does not match this exact batch and destination."
@@ -265,6 +272,10 @@ def publication(
         return {
             "kind": "publication-preview",
             "approvalDigest": approval,
+            "destination": {
+                "project": str(config.project_root),
+                "board": config.tracker.get("root") or "Configured local board",
+            },
             "items": [
                 {
                     "ref": row["ref"],
@@ -300,6 +311,11 @@ def publication(
         item = _existing(tracker, row, parent_id)
         _duplicates(tracker, row, parent_id, item)
         if item is None:
+            if read_only:
+                raise IntegrationError(
+                    "publication_incomplete",
+                    "The approved batch is not fully published. Reconcile the existing native operation before authorizing further writes.",
+                )
             item = tracker.create_work_item(
                 row["kind"],
                 row["title"],
@@ -312,6 +328,11 @@ def publication(
             raise conflict("Tracker read-back does not match the approved item.")
         for artifact in _artifacts(row):
             if not _artifact_present(tracker, item, artifact):
+                if read_only:
+                    raise IntegrationError(
+                        "publication_incomplete",
+                        "An approved artifact is missing. Reconcile the existing native operation before authorizing further writes.",
+                    )
                 tracker.publish_artifact(
                     item.id,
                     artifact["kind"],
@@ -322,6 +343,11 @@ def publication(
             if not _artifact_present(tracker, item, artifact):
                 raise conflict("Tracker artifact read-back could not be verified.")
         if row["state"] == "done" and item.state.value != "done":
+            if read_only:
+                raise IntegrationError(
+                    "publication_incomplete",
+                    "The approved completed Task has not reached Done. Reconcile the existing native operation before authorizing further writes.",
+                )
             tracker.transition_work_item(
                 item.id,
                 "done",
