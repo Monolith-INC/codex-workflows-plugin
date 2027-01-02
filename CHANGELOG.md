@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.39
+
+- Resolve the canonical Agile Task template through the native Toolkit command, independent of the CLI installation path.
+
 ## 0.5.38
 
 - Validate real implementation-plan file paths against the inventory contract and remove stale Task-selection wording during native planning recovery.
