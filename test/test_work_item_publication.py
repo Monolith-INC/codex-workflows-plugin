@@ -17,6 +17,19 @@ TOOLKIT = os.environ.get("AGILE_BACKLOG_TOOLKIT_EXECUTABLE", "")
 
 
 class PublicationScopeTests(unittest.TestCase):
+    def test_task_template_uses_native_command_not_executable_location(self):
+        from scripts.integrations.markdown_tracker import native_task_template
+
+        document = (
+            "---\ntype: ticket\nwork_item_type: Task\nprovider: local\nlanguage: en\n---\n"
+            "# Task\n\n## 🎯 What\n\nMeaningful work.\n"
+        )
+        template = "# Task\n\n## 🎯 What\n\n{{WHAT}}\n"
+        executable = Path("/unrelated/bin/abt")
+        with patch("scripts.integrations.markdown_tracker._call", return_value={"ok": True, "template": template}) as call:
+            self.assertEqual(native_task_template(executable, document), template)
+            call.assert_called_once_with(executable, {"operation": "template", "item": {"type": "Task", "language": "en"}})
+
     def test_same_title_allowed_under_different_draft_parents(self):
         from scripts.integrations.work_item_publication import _rows
 

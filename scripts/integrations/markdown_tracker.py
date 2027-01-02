@@ -113,15 +113,13 @@ def native_task_template(toolkit: Path, document: str) -> str | None:
     metadata = parse_header(header)
     if metadata.get("type") != "ticket" or metadata.get("work_item_type") != "Task":
         return None
-    suffix = ".en.md" if metadata.get("language", "en") == "en" else ".md"
-    path = (
-        toolkit.resolve().parent.parent
-        / "common/templates"
-        / ("canonical-task" + suffix)
-    )
-    if not path.is_file():
-        return None
-    template = path.read_text(encoding="utf-8")
+    # The executable is a public command, not a promise about filesystem layout.
+    # Ask the ABT owner for its canonical template through its native contract.
+    language = metadata.get("language", "en")
+    result = _call(toolkit, {"operation": "template", "item": {"type": "Task", "language": language}})
+    template = result.get("template")
+    if not isinstance(template, str) or not template.strip():
+        raise IntegrationError("toolkit_error", "The native Agile Task template was not returned.")
     # Match the original accepted artifact, not an imagined shape.
     _, body = split_frontmatter(document)
     expected = {m[1].strip() for m in SECTION.finditer(template)}
