@@ -116,10 +116,15 @@ def native_task_template(toolkit: Path, document: str) -> str | None:
     # The executable is a public command, not a promise about filesystem layout.
     # Ask the ABT owner for its canonical template through its native contract.
     language = metadata.get("language", "en")
-    result = _call(toolkit, {"operation": "template", "item": {"type": "Task", "language": language}})
+    result = _call(
+        toolkit,
+        {"operation": "template", "item": {"type": "Task", "language": language}},
+    )
     template = result.get("template")
     if not isinstance(template, str) or not template.strip():
-        raise IntegrationError("toolkit_error", "The native Agile Task template was not returned.")
+        raise IntegrationError(
+            "toolkit_error", "The native Agile Task template was not returned."
+        )
     # Match the original accepted artifact, not an imagined shape.
     _, body = split_frontmatter(document)
     expected = {m[1].strip() for m in SECTION.finditer(template)}
